@@ -5,9 +5,12 @@
 //! existing secret goes. `docs/policy.md` describes the schema.
 
 pub mod builder;
+mod ssh;
 #[cfg(test)]
 mod tests;
 mod validate;
+
+pub use ssh::SshHostKey;
 
 use std::collections::BTreeMap;
 
