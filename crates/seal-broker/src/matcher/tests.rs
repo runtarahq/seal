@@ -1436,3 +1436,28 @@ fn a_path_below_the_revocation_endpoint_is_not_sent_the_client_secret() {
         assert_eq!(plan.rules[&field("client_secret")], rule, "{url}");
     }
 }
+
+// SSH values, which no endpoint serves yet.
+
+#[test]
+fn an_ssh_value_is_refused_at_an_http_or_postgres_endpoint() {
+    const HOST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBWvL3pH6xOwvBt7xdxGzMbq0bTjrix85cxIWAIUkAdU";
+    for host in ["api.example.com", "db.example.com"] {
+        for login in [
+            builder::ssh_key(host, 443, "u", &[HOST_KEY]).unwrap(),
+            builder::ssh_password(host, 5432, "u", &[HOST_KEY]).unwrap(),
+        ] {
+            let policies = fields(&[("login", login)]);
+            assert_eq!(
+                refusal(Request::to("https://api.example.com/").decide(&policies)),
+                ErrorCode::PolicyDenied
+            );
+            let plain = BTreeSet::new();
+            assert_eq!(
+                refusal(decide(&policies, &pg_head(5432, &plain))),
+                ErrorCode::PolicyDenied
+            );
+        }
+    }
+}

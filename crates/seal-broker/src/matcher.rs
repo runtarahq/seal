@@ -256,11 +256,13 @@ fn signs_only_for_its_exact_endpoint(rule: &Rule, target: &Target) -> bool {
     }
 }
 
-/// The other parts of a credential a rule names: its injection's, and a Postgres
-/// destination's user.
+/// The other parts of a credential a rule names: its injection's, and a Postgres or
+/// SSH destination's user.
 fn rule_parts(rule: &Rule) -> Vec<&Part> {
     let mut parts = parts_of(&rule.inject);
-    if let seal_format::policy::Destination::Postgres { user, .. } = &rule.destination {
+    if let seal_format::policy::Destination::Postgres { user, .. }
+    | seal_format::policy::Destination::Ssh { user, .. } = &rule.destination
+    {
         parts.push(user);
     }
     parts
@@ -306,6 +308,8 @@ fn parts_of(inject: &Inject) -> Vec<&Part> {
         | Inject::JsonField { .. }
         | Inject::JwtAssertion { .. }
         | Inject::PgPassword { .. }
+        | Inject::SshKey {}
+        | Inject::SshPassword {}
         | Inject::Companion { .. } => Vec::new(),
     }
 }
@@ -465,6 +469,7 @@ fn placements_of(inject: &Inject) -> Vec<Placement> {
         ],
         Inject::ClientCert { .. } => vec![Placement::Unique("client certificate")],
         Inject::PgPassword { .. } => vec![Placement::Unique("Postgres login")],
+        Inject::SshKey {} | Inject::SshPassword {} => vec![Placement::Unique("SSH login")],
         Inject::Companion { .. } => Vec::new(),
     }
 }
@@ -715,6 +720,7 @@ fn strictest_limits<'a>(rules: impl Iterator<Item = &'a Rule>) -> RuleLimits {
             ),
             max_stream_duration_s: tighter(all.max_stream_duration_s, limits.max_stream_duration_s),
             pg_max_session_s: tighter(all.pg_max_session_s, limits.pg_max_session_s),
+            ssh_max_session_s: tighter(all.ssh_max_session_s, limits.ssh_max_session_s),
         })
 }
 

@@ -330,6 +330,111 @@
       }
     },
     {
+      "name": "SSH destination without host keys",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "sftp.example.com",
+              "port": 22,
+              "scheme": "ssh",
+              "user": {
+                "literal": "u"
+              }
+            },
+            "inject": {
+              "ssh_key": {}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "SSH host key with a comment",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "sftp.example.com",
+              "host_keys": [
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBWvL3pH6xOwvBt7xdxGzMbq0bTjrix85cxIWAIUkAdU root@sftp"
+              ],
+              "port": 22,
+              "scheme": "ssh",
+              "user": {
+                "literal": "u"
+              }
+            },
+            "inject": {
+              "ssh_key": {}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "SSH host key whose encoding is another algorithm's",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "sftp.example.com",
+              "host_keys": [
+                "ssh-ed25519 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAZnu5P8O1th6SmUzb/RlVOFrGsAm3XWDKS7a1rezL0XPyylxMKn3j9SOITjDWHJhVaa1SD/cGCrN/Iji0e9YDE="
+              ],
+              "port": 22,
+              "scheme": "ssh",
+              "user": {
+                "literal": "u"
+              }
+            },
+            "inject": {
+              "ssh_key": {}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "SSH RSA host key of 1024 bits",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "sftp.example.com",
+              "host_keys": [
+                "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQDDvX9PSQhZleda25tukCRn1+8BTIBbGOdvGP1gG8wiRNwDcxPqD9H4ibBAWpNUaEBqV11u0foHa465TWDkmUHSByoEOjOzrD1vYYeVZ59BnpWcswi9xOTw2etD1qaHjxWv+fgYY9CW3eXpTyjVkkXSmPqF1KLZ7y6Dd5x3tKG05w=="
+              ],
+              "port": 22,
+              "scheme": "ssh",
+              "user": {
+                "literal": "u"
+              }
+            },
+            "inject": {
+              "ssh_key": {}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "SSH login at an HTTP destination",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "scheme": "https"
+            },
+            "inject": {
+              "ssh_password": {}
+            }
+          }
+        ]
+      }
+    },
+    {
       "name": "nested response policy",
       "policy": {
         "rules": [
@@ -405,6 +510,10 @@
     {
       "canonical": "{\"rules\":[{\"destination\":{\"scheme\":\"https\",\"host\":\"*.example.com\"},\"inject\":{\"header\":{\"name\":\"Authorization\",\"format\":\"Bearer {}\"}}}]}",
       "name": "host pattern"
+    },
+    {
+      "canonical": "{\"rules\":[{\"destination\":{\"scheme\":\"ssh\",\"host\":\"sftp.example.com\",\"port\":22,\"user\":{\"literal\":\"ingest\"},\"host_keys\":[\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBWvL3pH6xOwvBt7xdxGzMbq0bTjrix85cxIWAIUkAdU\",\"ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAZnu5P8O1th6SmUzb/RlVOFrGsAm3XWDKS7a1rezL0XPyylxMKn3j9SOITjDWHJhVaa1SD/cGCrN/Iji0e9YDE=\"]},\"inject\":{\"ssh_key\":{}}}]}",
+      "name": "SSH key, for a server with two host keys"
     },
     {
       "canonical": "{\"intake\":{\"outputs\":{\"api_key\":\"ksDuskwoEUsOeEeE5i_NObMkhp-_ZJmlJ2CK1cmBYWQ\",\"signing_secret\":\"pzLeGqSSkVqCIif-KjedcMI-ewPffAqrmrL0FFoStRI\"},\"not_after\":1800000000}}",

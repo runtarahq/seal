@@ -472,7 +472,7 @@ pub fn build_head(
                 })?;
                 client_cert = Some(material);
             }
-            Inject::PgPassword { .. } => {
+            Inject::PgPassword { .. } | Inject::SshKey {} | Inject::SshPassword {} => {
                 return Err(BrokerError::for_field(
                     ErrorCode::PolicyDenied,
                     "this version cannot perform this field's injection",

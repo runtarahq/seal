@@ -5,6 +5,17 @@ All notable changes to seal are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Security fixes are also announced as
 GitHub Security Advisories.
 
+## [Unreleased]
+
+### Added
+
+- SSH in the policy format: a destination with `scheme: "ssh"`, its `user`, and the
+  `host_keys` the server must prove it holds, pinned as in `known_hosts`; the
+  injections `ssh_key` and `ssh_password`; the limit `ssh_max_session_s`; and the
+  builders `ssh_key` and `ssh_password`. See [`docs/policy.md`](docs/policy.md#ssh).
+  seal does not open SSH sessions yet, so a value sealed under such a policy is
+  refused wherever it is presented.
+
 ## [0.3.1]
 
 ### Changed

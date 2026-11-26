@@ -1422,6 +1422,7 @@ mod tests {
             buffered_total_timeout_s: Some(u32::MAX),
             max_stream_duration_s: None,
             pg_max_session_s: None,
+            ssh_max_session_s: None,
         });
         assert_eq!(looser.buffer_cap, limits.buffer_cap);
         assert_eq!(looser.idle_timeout, limits.idle_timeout);

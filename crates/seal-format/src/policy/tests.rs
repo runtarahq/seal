@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 
+use super::ssh::tests::{ED25519, P256};
 use super::*;
 
 fn bearer_rule() -> Value {
@@ -1644,4 +1645,162 @@ fn an_intake_is_built_from_its_outputs_and_none_is_an_intake() {
         FormatError::InvalidPolicy("an intake's output cannot be an intake")
     );
     Policy::for_intake(&BTreeMap::new(), 7).unwrap_err();
+}
+
+// SSH.
+
+fn ssh(change: impl FnOnce(&mut Value)) -> Result<Policy, FormatError> {
+    let mut rule = json!({
+        "destination": {
+            "scheme": "ssh", "host": "sftp.example.com", "port": 22,
+            "user": { "literal": "ingest" }, "host_keys": [ED25519]
+        },
+        "inject": { "ssh_key": {} }
+    });
+    change(&mut rule);
+    parse(&json!({ "rules": [rule] }))
+}
+
+#[test]
+fn accepts_an_ssh_rule_with_a_key_or_a_password() {
+    let policy = ssh(|_| {}).unwrap();
+    let Destination::Ssh {
+        host,
+        port,
+        user,
+        host_keys,
+    } = &policy.rules[0].destination
+    else {
+        panic!("not SSH");
+    };
+    assert_eq!(host.as_str(), "sftp.example.com");
+    assert_eq!(*port, 22);
+    assert_eq!(*user, Part::Literal("ingest".to_owned()));
+    assert_eq!(host_keys[0].as_str(), ED25519);
+    assert_eq!(policy.rules[0].inject, Inject::SshKey {});
+    assert_eq!(policy.rules[0].destination.effective_port(), 22);
+
+    let password = ssh(|r| r["inject"] = json!({ "ssh_password": {} })).unwrap();
+    assert_eq!(password.rules[0].inject, Inject::SshPassword {});
+    // The user can come from the record, as a plain field or a sealed companion.
+    ssh(|r| {
+        r["destination"]["user"] = json!({ "field": "user" });
+        r["plain"] = json!(["user"]);
+    })
+    .unwrap();
+    ssh(|r| r["inject"] = json!({ "companion": {} })).unwrap();
+}
+
+#[test]
+fn an_ssh_rule_round_trips_in_one_canonical_form() {
+    let policy = ssh(|r| r["destination"]["host_keys"] = json!([ED25519, P256])).unwrap();
+    let text = String::from_utf8(policy.canonical_json().unwrap()).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            r#"{{"rules":[{{"destination":{{"scheme":"ssh","host":"sftp.example.com","port":22,"user":{{"literal":"ingest"}},"host_keys":["{ED25519}","{P256}"]}},"inject":{{"ssh_key":{{}}}}}}]}}"#
+        )
+    );
+    assert_eq!(Policy::from_json(text.as_bytes()).unwrap(), policy);
+}
+
+#[test]
+fn ssh_destinations_need_their_fields_and_no_others() {
+    for missing in ["port", "user", "host_keys"] {
+        ssh(|r| {
+            r["destination"].as_object_mut().unwrap().remove(missing);
+        })
+        .unwrap_err();
+    }
+    ssh(|r| r["destination"]["port"] = json!(0)).unwrap_err();
+    ssh(|r| r["destination"]["host"] = json!("*.example.com")).unwrap_err();
+    ssh(|r| r["destination"]["user"] = json!({ "literal": "" })).unwrap_err();
+    ssh(|r| r["destination"]["user"] = json!({ "literal": "a\nb" })).unwrap_err();
+    for (option, value) in [
+        ("path_prefix", json!("/a")),
+        ("path", json!("/a")),
+        ("databases", json!(["a"])),
+        ("tls", json!("unverified")),
+        ("allow_replication", json!(true)),
+    ] {
+        ssh(|r| r["destination"][option] = value).unwrap_err();
+    }
+    // Host keys belong to SSH alone.
+    with_destination(json!({ "scheme": "https", "host": "a.example.com", "host_keys": [ED25519] }))
+        .unwrap_err();
+    postgres(|d| d["host_keys"] = json!([ED25519])).unwrap_err();
+}
+
+#[test]
+fn an_ssh_destination_pins_between_one_and_eight_distinct_host_keys() {
+    ssh(|r| r["destination"]["host_keys"] = json!([])).unwrap_err();
+    ssh(|r| r["destination"]["host_keys"] = json!([ED25519, ED25519])).unwrap_err();
+    ssh(|r| r["destination"]["host_keys"] = json!(["ssh-ed25519 AAAA"])).unwrap_err();
+    // Eight distinct keys, then a ninth.
+    let keys: Vec<String> = (0..9_u8)
+        .map(|index| {
+            let mut blob = vec![0, 0, 0, 11];
+            blob.extend(b"ssh-ed25519");
+            blob.extend([0, 0, 0, 32]);
+            blob.extend([index; 32]);
+            format!(
+                "ssh-ed25519 {}",
+                base64::engine::general_purpose::STANDARD.encode(blob)
+            )
+        })
+        .collect();
+    ssh(|r| r["destination"]["host_keys"] = json!(keys[..8])).unwrap();
+    ssh(|r| r["destination"]["host_keys"] = json!(keys)).unwrap_err();
+}
+
+#[test]
+fn an_ssh_login_goes_only_to_an_ssh_destination() {
+    for inject in [
+        json!({ "header": { "name": "A", "format": "{}" } }),
+        json!({ "basic": { "username": { "literal": "u" } } }),
+        json!({ "pg_password": {} }),
+        json!({ "client_cert": { "cert": { "field": "cert" } } }),
+    ] {
+        ssh(|r| r["inject"] = inject.clone()).unwrap_err();
+    }
+    for inject in [json!({ "ssh_key": {} }), json!({ "ssh_password": {} })] {
+        with_inject(inject.clone()).unwrap_err();
+        postgres_with_inject(inject).unwrap_err();
+    }
+    ssh(|r| r["inject"] = json!({ "ssh_key": { "passphrase": "x" } })).unwrap_err();
+}
+
+fn postgres_with_inject(inject: Value) -> Result<Policy, FormatError> {
+    parse(&json!({ "rules": [{
+        "destination": {
+            "scheme": "postgres", "host": "db.example.com", "port": 5432,
+            "user": { "literal": "u" }
+        },
+        "inject": inject
+    }] }))
+}
+
+#[test]
+fn an_ssh_rule_has_none_of_the_http_options() {
+    for (option, value) in [
+        ("methods", json!(["GET"])),
+        ("allow_plain_http", json!(true)),
+        ("require_form", json!({ "a": ["b"] })),
+        ("allow_injected_path", json!("/bot{}")),
+        (
+            "seal_response",
+            json!({ "format": "json", "fields": [{ "at": "/a", "as": "a", "policy": "p" }] }),
+        ),
+    ] {
+        ssh(|r| r[option] = value).unwrap_err();
+    }
+    // A private address is the deployment's to allow, as for any destination.
+    ssh(|r| r["allow_private_destination"] = json!(true)).unwrap();
+}
+
+#[test]
+fn an_ssh_session_limit_tightens_and_is_never_zero() {
+    let policy = ssh(|r| r["limits"] = json!({ "ssh_max_session_s": 600 })).unwrap();
+    assert_eq!(policy.rules[0].limits.unwrap().ssh_max_session_s, Some(600));
+    ssh(|r| r["limits"] = json!({ "ssh_max_session_s": 0 })).unwrap_err();
 }

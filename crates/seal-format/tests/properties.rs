@@ -107,6 +107,16 @@ fn policy() -> impl Strategy<Value = Policy> {
         }),
         (host(), 1_u16..=65535, "[a-z_]{1,16}")
             .prop_map(|(host, port, user)| { builder::postgres(&host, port, &user).unwrap() }),
+        (host(), 1_u16..=65535, "[a-z_]{1,16}", any::<bool>()).prop_map(
+            |(host, port, user, with_key)| {
+                const HOST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBWvL3pH6xOwvBt7xdxGzMbq0bTjrix85cxIWAIUkAdU";
+                if with_key {
+                    builder::ssh_key(&host, port, &user, &[HOST_KEY]).unwrap()
+                } else {
+                    builder::ssh_password(&host, port, &user, &[HOST_KEY]).unwrap()
+                }
+            }
+        ),
     ]
 }
 

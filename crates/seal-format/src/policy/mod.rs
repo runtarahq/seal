@@ -409,6 +409,18 @@ pub enum Destination {
         /// privileges. Accepted so that a value sealed with it still opens.
         allow_replication: bool,
     },
+    /// An SSH server.
+    Ssh {
+        /// The exact host.
+        host: Host,
+        /// The exact port.
+        port: u16,
+        /// The user a session logs in as.
+        user: Part,
+        /// The host keys the server may prove it holds: one or more, so that a server
+        /// can change its key without the value being sealed again.
+        host_keys: Vec<SshHostKey>,
+    },
 }
 
 impl Destination {
@@ -417,7 +429,7 @@ impl Destination {
     pub fn effective_port(&self) -> u16 {
         match self {
             Self::Http { scheme, port, .. } => port.unwrap_or_else(|| scheme.default_port()),
-            Self::Postgres { port, .. } => *port,
+            Self::Postgres { port, .. } | Self::Ssh { port, .. } => *port,
         }
     }
 }
@@ -468,6 +480,8 @@ struct RawDestination {
     tls: Option<PgTls>,
     #[serde(default, skip_serializing_if = "is_false")]
     allow_replication: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_keys: Option<Vec<SshHostKey>>,
 }
 
 impl TryFrom<RawDestination> for Destination {
@@ -483,6 +497,11 @@ impl TryFrom<RawDestination> for Destination {
                         "a Postgres destination has no path prefix",
                     ));
                 }
+                if raw.host_keys.is_some() {
+                    return Err(FormatError::InvalidPolicy(
+                        "a Postgres destination has SSH options",
+                    ));
+                }
                 return Ok(Self::Postgres {
                     host: raw.host,
                     port: raw.port.ok_or(FormatError::InvalidPolicy(
@@ -496,6 +515,30 @@ impl TryFrom<RawDestination> for Destination {
                     allow_replication: raw.allow_replication,
                 });
             }
+            "ssh" => {
+                if raw.path_prefix.is_some() || raw.path.is_some() {
+                    return Err(FormatError::InvalidPolicy(
+                        "an SSH destination has no path prefix",
+                    ));
+                }
+                if raw.databases.is_some() || raw.tls.is_some() || raw.allow_replication {
+                    return Err(FormatError::InvalidPolicy(
+                        "an SSH destination has Postgres options",
+                    ));
+                }
+                return Ok(Self::Ssh {
+                    host: raw.host,
+                    port: raw.port.ok_or(FormatError::InvalidPolicy(
+                        "an SSH destination needs a port",
+                    ))?,
+                    user: raw.user.ok_or(FormatError::InvalidPolicy(
+                        "an SSH destination needs a user",
+                    ))?,
+                    host_keys: raw.host_keys.ok_or(FormatError::InvalidPolicy(
+                        "an SSH destination needs its host keys",
+                    ))?,
+                });
+            }
             _ => return Err(FormatError::InvalidPolicy("unknown scheme")),
         };
         if raw.databases.is_some()
@@ -505,6 +548,11 @@ impl TryFrom<RawDestination> for Destination {
         {
             return Err(FormatError::InvalidPolicy(
                 "an HTTP destination has Postgres options",
+            ));
+        }
+        if raw.host_keys.is_some() {
+            return Err(FormatError::InvalidPolicy(
+                "an HTTP destination has SSH options",
             ));
         }
         Ok(Self::Http {
@@ -536,6 +584,7 @@ impl From<Destination> for RawDestination {
                 user: None,
                 tls: None,
                 allow_replication: false,
+                host_keys: None,
             },
             Destination::Postgres {
                 host,
@@ -556,6 +605,24 @@ impl From<Destination> for RawDestination {
                 // The default is left out, so a policy has one canonical form.
                 tls: (tls != PgTls::VerifyFull).then_some(tls),
                 allow_replication,
+                host_keys: None,
+            },
+            Destination::Ssh {
+                host,
+                port,
+                user,
+                host_keys,
+            } => Self {
+                scheme: "ssh".to_owned(),
+                host,
+                port: Some(port),
+                path_prefix: None,
+                path: None,
+                databases: None,
+                user: Some(user),
+                tls: None,
+                allow_replication: false,
+                host_keys: Some(host_keys),
             },
         }
     }
@@ -770,6 +837,12 @@ pub enum Inject {
         #[serde(default, skip_serializing_if = "is_false")]
         require_channel_binding: bool,
     },
+    /// As the private key of an SSH login, in OpenSSH's format or PEM, with no
+    /// passphrase. seal signs the login with it; the server never sees the key.
+    SshKey {},
+    /// As the password of an SSH login. The server receives the password itself, so it
+    /// goes only to a server holding one of the destination's host keys.
+    SshPassword {},
     /// Not used directly: another field's rule uses this value at this
     /// destination, and it may go nowhere else.
     Companion {
@@ -1023,4 +1096,7 @@ pub struct RuleLimits {
     /// The longest Postgres session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pg_max_session_s: Option<u32>,
+    /// The longest SSH session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_max_session_s: Option<u32>,
 }

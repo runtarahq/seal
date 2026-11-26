@@ -1,0 +1,1 @@
+{"rules":[{"destination":{"scheme":"ssh","host":"sftp.example.com","port":22,"user":{"literal":"ingest"},"host_keys":["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBWvL3pH6xOwvBt7xdxGzMbq0bTjrix85cxIWAIUkAdU"]},"inject":{"ssh_key":{}},"limits":{"ssh_max_session_s":600}}]}
