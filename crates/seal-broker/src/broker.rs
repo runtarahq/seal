@@ -30,6 +30,7 @@ use crate::net::{Connect, DnsResolver, Resolve, TcpConnector};
 use crate::pg::session::PgSession;
 use crate::relay::RelayLimits;
 use crate::response_seal::seal_response_fields;
+use crate::ssh::session::{Credential, SshChannel, SshSession};
 use crate::target::Target;
 
 mod admit;
@@ -59,6 +60,8 @@ pub struct Limits {
     pub max_stream_duration: Option<Duration>,
     /// The longest a Postgres session may last.
     pub pg_max_session: Duration,
+    /// The longest an SSH session may last.
+    pub ssh_max_session: Duration,
     /// How far ahead an intake envelope's `not_after` may be. Whoever seals the
     /// envelope writes that time, so this is what bounds it.
     pub max_intake_lifetime: Duration,
@@ -75,6 +78,7 @@ impl Default for Limits {
             buffered_total_timeout: Duration::from_secs(60),
             max_stream_duration: None,
             pg_max_session: Duration::from_secs(8 * 3600),
+            ssh_max_session: Duration::from_secs(8 * 3600),
             max_intake_lifetime: Duration::from_secs(15 * 60),
         }
     }
@@ -109,6 +113,7 @@ impl Limits {
                 (None, limit) => limit.map(|limit| Duration::from_secs(u64::from(limit))),
             },
             pg_max_session: seconds(self.pg_max_session, rule.pg_max_session_s),
+            ssh_max_session: seconds(self.ssh_max_session, rule.ssh_max_session_s),
             max_intake_lifetime: self.max_intake_lifetime,
         }
     }
@@ -233,6 +238,26 @@ pub struct ConnectRequest {
     pub host: String,
     /// The server's port.
     pub port: u16,
+}
+
+/// An SSH session to open. It holds no credentials.
+pub struct SshConnectRequest {
+    /// Who is asking, for the audit record.
+    pub caller: String,
+    /// The keyset the values are sealed to.
+    pub keyset: KeysetId,
+    /// The record the values belong to.
+    pub item: ItemId,
+    /// The sealed values, by field name.
+    pub sealed: BTreeMap<FieldName, Presented>,
+    /// Plain parts of a credential, by field name.
+    pub plain: BTreeMap<FieldName, String>,
+    /// The server's host, as the policy names it.
+    pub host: String,
+    /// The server's port.
+    pub port: u16,
+    /// The channel to open.
+    pub channel: SshChannel,
 }
 
 /// A URL to presign, for a request the caller could have sent through seal. It holds
@@ -475,6 +500,146 @@ impl Broker {
             relay: RelayLimits {
                 idle: limits.idle_timeout,
                 max_session: limits.pg_max_session,
+                buffer: self.client.per_stream_buffer().max(8192),
+            },
+            client: Arc::clone(&self.client),
+            audit: Arc::clone(&self.audit),
+            record: Some(record),
+            started: tokio::time::Instant::now(),
+        })
+    }
+
+    /// Opens an SSH session: the values open, the policy allows the server, and the key
+    /// or password is usable, with no network traffic yet. The session then runs over
+    /// the caller's stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BrokerError`] with the reason, which never includes a value. A refusal
+    /// is audited.
+    pub async fn open_ssh_session(
+        &self,
+        request: SshConnectRequest,
+    ) -> Result<SshSession, BrokerError> {
+        let ts = self
+            .clock
+            .now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let mut record = AuditRecord {
+            ts,
+            op: "connect",
+            caller: request.caller.clone(),
+            keyset: request.keyset.to_string(),
+            item: request.item.to_string(),
+            fields: request.sealed.keys().map(ToString::to_string).collect(),
+            shared: Vec::new(),
+            rules: Vec::new(),
+            method: request.channel.as_str().to_owned(),
+            host: Some(format!("{}:{}", request.host, request.port)),
+            path: None,
+            status: None,
+            bytes_in: 0,
+            bytes_out: 0,
+            ms: 0,
+            outcome: Outcome::Refused,
+            code: None,
+            pg_auth: None,
+            verified: None,
+            expires_s: None,
+            policies: Vec::new(),
+        };
+        match self.prepare_ssh_session(request, &mut record).await {
+            Ok(session) => Ok(session),
+            Err(error) => {
+                record.code = Some(error.code().as_str());
+                // The caller hears the refusal either way.
+                let _ = self.audit.record(&record);
+                Err(error)
+            }
+        }
+    }
+
+    async fn prepare_ssh_session(
+        &self,
+        request: SshConnectRequest,
+        record: &mut AuditRecord,
+    ) -> Result<SshSession, BrokerError> {
+        self.audit_ready()?;
+        let SshConnectRequest {
+            keyset,
+            item,
+            sealed,
+            plain,
+            host,
+            port,
+            channel,
+            ..
+        } = request;
+        let (secrets, policies, _) = self.open_all(&keyset, &item, &sealed).await?;
+        let names: BTreeSet<FieldName> = plain.keys().cloned().collect();
+        let plan = decide(
+            &policies,
+            &RequestHead {
+                endpoint: Endpoint::Ssh { host: &host, port },
+                method: seal_format::policy::Method::Get,
+                header_names: &[],
+                plain: &names,
+                presign: false,
+            },
+        )?;
+        record.rules = plan.rules.values().copied().collect();
+        let terms = crate::matcher::ssh_terms(&policies, &plan)?;
+        drop(policies);
+        let sources = Sources {
+            secrets: &secrets,
+            plain: &plain,
+        };
+        let user = String::from_utf8(sources.part(&terms.user)?.to_vec())
+            .map_err(|_| BrokerError::new(ErrorCode::BadRequest, "the user is not UTF-8"))?;
+        // Read before any connection, so that a key or password that cannot be used is
+        // refused without contacting the server.
+        let credential = match &terms.login {
+            crate::matcher::SshLogin::Key(field) => {
+                let secret = sources.part(&seal_format::policy::Part::Field(field.clone()))?;
+                Credential::Key(Box::new(crate::ssh::key::UserKey::parse(&secret).map_err(
+                    |error| {
+                        BrokerError::for_field(error.code(), "the SSH key cannot be used", field)
+                    },
+                )?))
+            }
+            crate::matcher::SshLogin::Password(field) => {
+                let secret = sources.part(&seal_format::policy::Part::Field(field.clone()))?;
+                let password = std::str::from_utf8(&secret).map_err(|_| {
+                    BrokerError::for_field(
+                        ErrorCode::BadRequest,
+                        "the SSH password is not UTF-8",
+                        field,
+                    )
+                })?;
+                Credential::Password(zeroize::Zeroizing::new(password.to_owned()))
+            }
+        };
+        drop(secrets);
+        let limits = self.limits.tightened_by(&plan.limits);
+        let mut record = record.clone();
+        record.outcome = Outcome::Cancelled;
+        Ok(SshSession {
+            host,
+            port,
+            user,
+            host_keys: terms
+                .host_keys
+                .iter()
+                .map(|key| key.blob().to_vec())
+                .collect(),
+            credential: Some(credential),
+            channel,
+            allow_private: plan.allow_private_destination,
+            connect_timeout: limits.connect_timeout,
+            relay: RelayLimits {
+                idle: limits.idle_timeout,
+                max_session: limits.ssh_max_session,
                 buffer: self.client.per_stream_buffer().max(8192),
             },
             client: Arc::clone(&self.client),
@@ -1456,6 +1621,35 @@ mod tests {
                 .tightened_by(&RuleLimits::default())
                 .max_stream_duration,
             Some(Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn a_rule_can_shorten_an_ssh_session_but_not_lengthen_one() {
+        let global = Limits {
+            ssh_max_session: Duration::from_secs(600),
+            ..Limits::default()
+        };
+        let shorter = RuleLimits {
+            ssh_max_session_s: Some(60),
+            ..RuleLimits::default()
+        };
+        let longer = RuleLimits {
+            ssh_max_session_s: Some(6000),
+            ..RuleLimits::default()
+        };
+        assert_eq!(
+            global.tightened_by(&shorter).ssh_max_session,
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            global.tightened_by(&longer).ssh_max_session,
+            Duration::from_secs(600)
+        );
+        // Each protocol's limit is its own.
+        assert_eq!(
+            global.tightened_by(&shorter).pg_max_session,
+            Limits::default().pg_max_session
         );
     }
 

@@ -69,6 +69,13 @@ pub enum Endpoint<'a> {
         /// The port.
         port: u16,
     },
+    /// An SSH server.
+    Ssh {
+        /// The host, as the caller named it.
+        host: &'a str,
+        /// The port.
+        port: u16,
+    },
 }
 
 /// What a caller asks for, without the secrets.
@@ -236,6 +243,11 @@ fn rule_matches(rule: &Rule, head: &RequestHead<'_>) -> bool {
         Endpoint::Postgres { host, port } => matches!(
             &rule.destination,
             seal_format::policy::Destination::Postgres { host: allowed, port: allowed_port, .. }
+                if allowed.as_str() == host && *allowed_port == port
+        ),
+        Endpoint::Ssh { host, port } => matches!(
+            &rule.destination,
+            seal_format::policy::Destination::Ssh { host: allowed, port: allowed_port, .. }
                 if allowed.as_str() == host && *allowed_port == port
         ),
     }
@@ -817,4 +829,69 @@ pub fn postgres_terms(
     let terms =
         terms.ok_or_else(|| BrokerError::new(ErrorCode::PolicyDenied, "nothing logs in"))?;
     Ok(terms)
+}
+
+/// What the matched rules allow for an SSH session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshTerms {
+    /// The user to log in as.
+    pub user: Part,
+    /// The host keys the server must prove it holds one of.
+    pub host_keys: Vec<seal_format::policy::SshHostKey>,
+    /// The field holding the key or the password, and which it is.
+    pub login: SshLogin,
+}
+
+/// How an SSH session logs in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SshLogin {
+    /// With a private key, in this field.
+    Key(FieldName),
+    /// With a password, in this field.
+    Password(FieldName),
+}
+
+/// The terms of an SSH session, from a plan made for an SSH endpoint. One value logs
+/// in; others the plan holds are companions its rule names, such as the user.
+///
+/// # Errors
+///
+/// [`ErrorCode::PolicyDenied`] if no value logs in, or a matched rule is not for SSH.
+pub fn ssh_terms(
+    policies: &BTreeMap<FieldName, Policy>,
+    plan: &Plan,
+) -> Result<SshTerms, BrokerError> {
+    let denied =
+        |detail, field: &FieldName| BrokerError::for_field(ErrorCode::PolicyDenied, detail, field);
+    // The placements allow one SSH login, and nothing else is a primary at an SSH
+    // destination; checked again here, since a session acts on what this returns.
+    let [injection] = plan.injections.as_slice() else {
+        return Err(BrokerError::new(
+            ErrorCode::PolicyDenied,
+            "an SSH session needs exactly one login",
+        ));
+    };
+    let field = &injection.field;
+    let rule = policies
+        .get(field)
+        .and_then(|policy| policy.rules.get(injection.rule_index))
+        .ok_or_else(|| {
+            BrokerError::for_field(ErrorCode::Internal, "a matched rule is missing", field)
+        })?;
+    let seal_format::policy::Destination::Ssh {
+        user, host_keys, ..
+    } = &rule.destination
+    else {
+        return Err(denied("this rule is not for an SSH server", field));
+    };
+    let login = match &injection.inject {
+        Inject::SshKey {} => SshLogin::Key(field.clone()),
+        Inject::SshPassword {} => SshLogin::Password(field.clone()),
+        _ => return Err(denied("this rule does not log in to SSH", field)),
+    };
+    Ok(SshTerms {
+        user: user.clone(),
+        host_keys: host_keys.clone(),
+        login,
+    })
 }

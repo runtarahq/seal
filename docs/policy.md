@@ -148,8 +148,9 @@ it against the server's own copy, such as `ssh-keygen -lf
 
 What a session can do once logged in, such as SFTP only, read-only, or within a
 directory, is for the server's configuration of the user, as a Postgres role's
-privileges are for the database. seal does not open SSH sessions yet, so a value
-sealed under an SSH policy is refused wherever it is presented.
+privileges are for the database. seal's service and `seal-client` do not offer SSH
+sessions yet, so a value sealed under an SSH policy is refused wherever it is presented
+to them.
 
 ## Injections
 
@@ -443,8 +444,12 @@ options above.
 
 ### `ssh_key`
 
-The secret is an SSH private key, in OpenSSH's format or PEM, with no passphrase. seal
-signs the login with it, and the server never sees the key. Needs an SSH destination.
+The secret is an SSH private key with no passphrase: Ed25519, ECDSA on P-256 or P-384,
+or RSA of 2048 to 4096 bits. It may be in OpenSSH's format, as `ssh-keygen` writes it,
+or PEM, as PKCS #8 (`BEGIN PRIVATE KEY`) or, for RSA, PKCS #1 (`BEGIN RSA PRIVATE
+KEY`). seal signs the login with it, and the server never sees the key; an RSA key signs
+with SHA-512 or SHA-256, never SHA-1. A key that cannot be used is refused before seal
+connects. Needs an SSH destination.
 
 ```json
 { "rules": [{

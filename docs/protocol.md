@@ -67,6 +67,8 @@ the same code.
 | `UPSTREAM_CONNECT`, `UPSTREAM_TLS`, `UPSTREAM_RESET` | The provider could not be reached, or failed | Yes |
 | `UPSTREAM_TIMEOUT` | No progress within a timeout | Yes |
 | `PG_AUTH_FAILED` | A Postgres login failed | No |
+| `SSH_HOST_KEY` | An SSH server did not prove it holds any of the rule's pinned host keys, so nothing was sent to it: the server's key changed, or something is in its place | No |
+| `SSH_AUTH_FAILED` | An SSH login failed, or an RSA key's server takes only SHA-1 signatures | No |
 | `LIMIT_EXCEEDED` | A rate or concurrency limit was reached | Yes |
 | `INTAKE_STALE` | An intake envelope is past its `not_after`, or a policy is not the one it names for a field. Not as it is: make a new offer and have the secret sealed again | No |
 | `INTAKE_INVALID` | An intake envelope's secret is not an object of fields, a field that is not optional is absent, or one does not fit in a value | No |

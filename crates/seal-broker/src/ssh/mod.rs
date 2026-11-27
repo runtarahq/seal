@@ -2,3 +2,4 @@
 //! channel, and relays its bytes.
 
 pub mod key;
+pub mod session;

@@ -80,6 +80,10 @@ pub enum ErrorCode {
     /// An intake envelope's secret is not an object of fields, lacks a field that is
     /// not optional, or holds one too large to seal.
     IntakeInvalid,
+    /// An SSH server did not prove it holds any of the rule's pinned host keys.
+    SshHostKey,
+    /// An SSH login failed.
+    SshAuthFailed,
     /// seal could not be reached, or did not say why.
     Transport,
 }
@@ -106,6 +110,8 @@ impl ErrorCode {
         ("INTERNAL", Self::Internal),
         ("INTAKE_STALE", Self::IntakeStale),
         ("INTAKE_INVALID", Self::IntakeInvalid),
+        ("SSH_HOST_KEY", Self::SshHostKey),
+        ("SSH_AUTH_FAILED", Self::SshAuthFailed),
         ("TRANSPORT", Self::Transport),
     ];
 

@@ -44,6 +44,11 @@ pub enum ErrorCode {
     PgAuthFailed,
     /// A concurrency limit was reached. May be retried.
     LimitExceeded,
+    /// An SSH server did not prove it holds any of the rule's pinned host keys. Nothing
+    /// was sent to it.
+    SshHostKey,
+    /// An SSH login failed. The server's message is not passed on.
+    SshAuthFailed,
     /// An intake envelope is past its time, or a policy is not the one it names. A new
     /// offer is needed, and the secret sealed again.
     IntakeStale,
@@ -76,6 +81,8 @@ impl ErrorCode {
             Self::UpstreamReset => "UPSTREAM_RESET",
             Self::PgAuthFailed => "PG_AUTH_FAILED",
             Self::LimitExceeded => "LIMIT_EXCEEDED",
+            Self::SshHostKey => "SSH_HOST_KEY",
+            Self::SshAuthFailed => "SSH_AUTH_FAILED",
             Self::IntakeStale => "INTAKE_STALE",
             Self::IntakeInvalid => "INTAKE_INVALID",
             Self::Internal => "INTERNAL",

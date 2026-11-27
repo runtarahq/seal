@@ -13,8 +13,14 @@ GitHub Security Advisories.
   `host_keys` the server must prove it holds, pinned as in `known_hosts`; the
   injections `ssh_key` and `ssh_password`; the limit `ssh_max_session_s`; and the
   builders `ssh_key` and `ssh_password`. See [`docs/policy.md`](docs/policy.md#ssh).
-  seal does not open SSH sessions yet, so a value sealed under such a policy is
-  refused wherever it is presented.
+- SSH sessions in `seal-broker`: `Broker::open_ssh_session` logs in to the server with
+  a sealed key or password, once the server has proved it holds a pinned host key,
+  opens the `sftp` subsystem, and relays the caller's bytes to it, with an idle timeout
+  and `limits.ssh_max_session` (8 hours by default). seal signs with the key itself,
+  with `ring`. A session is audited when it begins and when it ends. New error codes
+  `SSH_HOST_KEY` and `SSH_AUTH_FAILED`. seal's service and `seal-client` do not offer
+  SSH sessions yet, so a value sealed under an SSH policy is refused wherever it is
+  presented to them.
 
 ### Changed
 

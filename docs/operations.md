@@ -158,6 +158,8 @@ coming from inside. `deny_cidrs` wins over both.
 | `limits.first_byte_timeout` | `60s` | Once the request is sent |
 | `limits.buffered_total_timeout` | `60s` | For a request holding a capped buffer |
 | `limits.max_stream_duration` | none | An optional total deadline for streams |
+| `limits.pg_max_session` | `8h` | The longest a [Postgres session](postgres.md) may last. A rule's `pg_max_session_s` can shorten it |
+| `limits.ssh_max_session` | `8h` | The longest an SSH session may last. A rule's `ssh_max_session_s` can shorten it |
 | `limits.max_intake_lifetime` | `15m` | How far ahead an [intake envelope](format.md#intake-envelopes)'s `not_after` may be when it is admitted. Whoever seals the envelope writes that time, so this is what bounds it. Keep the hosts' clocks closer than this |
 | `limits.shutdown_grace` | `30s` | Once told to stop, how long requests under way may take to finish. Those still running are then ended, so that each writes its audit record. Give seal's supervisor longer than this before it kills the process |
 | `limits.rate_per_caller` | `1000/s` | |

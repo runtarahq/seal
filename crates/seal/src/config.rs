@@ -507,6 +507,8 @@ pub struct LimitsConfig {
     pub max_stream_duration: Option<Interval>,
     /// The longest Postgres session.
     pub pg_max_session: Interval,
+    /// The longest SSH session.
+    pub ssh_max_session: Interval,
     /// How far ahead an intake envelope's `not_after` may be.
     pub max_intake_lifetime: Interval,
     /// How long requests under way may take to finish once seal is told to stop.
@@ -535,6 +537,7 @@ impl Default for LimitsConfig {
             buffered_total_timeout: Interval(Duration::from_secs(60)),
             max_stream_duration: None,
             pg_max_session: Interval(Duration::from_secs(8 * 3600)),
+            ssh_max_session: Interval(Duration::from_secs(8 * 3600)),
             max_intake_lifetime: Interval(Duration::from_secs(15 * 60)),
             shutdown_grace: Interval(Duration::from_secs(30)),
             rate_per_caller: Rate {

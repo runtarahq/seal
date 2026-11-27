@@ -40,6 +40,7 @@ working afterwards.
 | Caller that may destroy keysets | Make every value of the keysets it may use unreadable, for good | Read a value, or touch a keyset it may not use |
 | Provider | Receive the credentials sealed for it | Receive another destination's credentials |
 | Database server | Receive a SCRAM proof or, where the rule allows, an MD5 hash or a password | Pass as the real server: TLS verifies its name, and SCRAM its knowledge of the password |
+| SSH server | Receive a login signed with the sealed key, or the sealed password itself; send what the one channel seal opened carries | Pass as the real server, which must prove it holds a pinned host key before anything is sent; open a channel toward seal, such as a forwarded agent, X11 or a remote port forward; learn the private key |
 | Network attacker | Observe and interfere with traffic | Read or redirect credentials, given correct TLS validation |
 | Attacker with a stolen backup | Read the sealed values | Open them without the private keys |
 | Root on seal's host | Everything: **out of scope** | — |
@@ -88,6 +89,7 @@ working afterwards.
 | Caller's request to the policy | The matcher, a pure function over untrusted policies; strict URL parsing; refused headers | `crates/seal-broker/src/matcher/tests.rs` (with property tests), `url_match` and other fuzz targets, `caller_set_amz_headers_are_refused_before_dns` |
 | seal to provider | Address checks after DNS on every address; TLS; no redirects | `acceptance_a_private_address_is_refused_after_dns_with_no_connection`, `acceptance_redirects_are_returned_not_followed` |
 | seal to a Postgres server | TLS before sending; SCRAM with the server's signature, and channel binding when the server offers it; no login without the password being asked for | `the_server_must_offer_tls_and_prove_its_name`, `a_server_that_cannot_prove_it_knows_the_password_is_refused`, `a_server_that_never_asks_for_the_password_is_refused`, Postgres 14–18 in containers |
+| seal to an SSH server | The pinned host keys, checked before any credential is sent, with only their algorithms offered; a fixed set of key exchanges, host key algorithms and authenticated ciphers, with no SHA-1 and no compression, and ChaCha20-Poly1305 only with strict key exchange (Terrapin); signing with `ring` in seal, so russh never holds the key; every channel the server opens refused | `crates/seal-broker/tests/ssh.rs`: `a_server_without_a_pinned_host_key_hears_no_login`, `a_server_with_only_another_kind_of_host_key_is_refused`, `chacha20_without_strict_key_exchange_ends_before_the_login`, `channels_the_server_opens_toward_seal_are_refused` |
 | Provider's response to the caller | Response sealing of declared fields, refusing what it cannot parse for certain | `response_seal_*` fuzz targets, `xml_that_could_hide_a_token_is_refused` |
 | Everything seal writes or returns | No secret in logs, audit, metrics, errors or response heads | The canary scan after every test |
 
@@ -298,6 +300,14 @@ Known risks the design accepts. Each needs to stay true and documented as seal i
   login ends, not just for one request; the caller's preamble comes in between, under
   the idle timeout. `postgres-protocol`'s SCRAM also keeps copies derived from the
   password, which seal cannot wipe.
+- **An SSH key or password** stays in seal's memory from when the session opens until
+  its login ends. A key is read into `ring`'s key pair, which signs the login in seal;
+  russh is never handed it. Reading an OpenSSH or PEM key goes through `ssh-key`'s and
+  `rustls-pki-types`' decoders, whose working buffers seal cannot wipe. For an RSA key
+  in OpenSSH's format, d mod (p − 1) and d mod (q − 1) are computed in constant time,
+  in buffers seal wipes. A password is copied by russh into a string of its own, which
+  it does not wipe, until the request is written: as the server is to receive it, it
+  goes only to one that proved it holds a pinned host key.
 - **A presigned URL** is wiped when seal, the message that carries it and
   `seal-client` drop it. What remains is the transport's write and read buffers, as
   for every header above, and whatever copies the application makes.
@@ -345,7 +355,8 @@ Known risks the design accepts. Each needs to stay true and documented as seal i
   KMS, not by replacing the file. A role's temporary credentials work until they
   expire, wherever they were copied to, unless the role's sessions are revoked in IAM.
 - **Running operations are not interrupted** by a deletion or by revoking a wrapping
-  key. They end on their own limits, up to `pg_max_session` for Postgres.
+  key. They end on their own limits, up to `pg_max_session` for Postgres and
+  `ssh_max_session` for SSH.
 - **A killed process records nothing more.** A record is written when a request ends.
   Told to stop, seal ends what is still running after `shutdown_grace` and records it;
   killed outright, or crashed, it leaves no record of the requests then under way. A
