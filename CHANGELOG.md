@@ -16,6 +16,13 @@ GitHub Security Advisories.
   seal does not open SSH sessions yet, so a value sealed under such a policy is
   refused wherever it is presented.
 
+### Changed
+
+- `"allow_replication": false` is refused on a destination that is not Postgres, as
+  `true` was. It used to be accepted and dropped. Values already sealed are not
+  affected: a sealed policy has always been written in its canonical form, which leaves
+  the option out.
+
 ## [0.3.1]
 
 ### Changed

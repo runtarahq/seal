@@ -13,13 +13,17 @@ const MIN_RSA_BITS: usize = 2048;
 /// The largest RSA host key a rule may pin, in bits: OpenSSH's own limit.
 const MAX_RSA_BITS: usize = 16384;
 
-/// The largest RSA public exponent a rule may pin, in bytes (256 bits, NIST SP 800-56B).
-const MAX_RSA_EXPONENT_BYTES: usize = 32;
+/// The largest RSA public exponent a rule may pin: the largest `ring` and the `rsa` crate
+/// verify with, so a pinned key is one a session can check.
+const MAX_RSA_EXPONENT: u64 = (1 << 33) - 1;
 
-/// The largest valid host key wire encoding: a 16384-bit RSA key with a 256-bit
-/// exponent, each with a leading sign byte.
+/// The bytes [`MAX_RSA_EXPONENT`] takes, needing no sign byte.
+const MAX_RSA_EXPONENT_BYTES: usize = 5;
+
+/// The largest valid host key wire encoding: a 16384-bit RSA key, its modulus with a
+/// leading sign byte, and the largest exponent.
 const MAX_BLOB_BYTES: usize =
-    (4 + "ssh-rsa".len()) + (4 + 1 + MAX_RSA_EXPONENT_BYTES) + (4 + 1 + MAX_RSA_BITS / 8);
+    (4 + "ssh-rsa".len()) + (4 + MAX_RSA_EXPONENT_BYTES) + (4 + 1 + MAX_RSA_BITS / 8);
 
 /// The base64 length of [`MAX_BLOB_BYTES`], checked before decoding untrusted input.
 const MAX_ENCODED_BYTES: usize = MAX_BLOB_BYTES.div_ceil(3) * 4;
@@ -157,10 +161,12 @@ fn check_blob(
         _ => {
             let exponent = reader.mpint()?;
             let modulus = reader.mpint()?;
-            if exponent == [1]
-                || exponent.len() > MAX_RSA_EXPONENT_BYTES
-                || exponent.last().is_some_and(|byte| byte % 2 == 0)
-            {
+            let exponent = (exponent.len() <= MAX_RSA_EXPONENT_BYTES).then(|| {
+                exponent
+                    .iter()
+                    .fold(0_u64, |value, byte| value << 8 | u64::from(*byte))
+            });
+            if !exponent.is_some_and(|e| e % 2 == 1 && (3..=MAX_RSA_EXPONENT).contains(&e)) {
                 return Err(FormatError::InvalidPolicy(
                     "an RSA host key's exponent is not valid",
                 ));
@@ -356,9 +362,8 @@ pub(crate) mod tests {
         let mut modulus = vec![0_u8];
         modulus.extend([0xff; 256]);
         rsa(&[1, 0, 1], &modulus).unwrap();
-        // 16384 bits with the largest allowed exponent (256 bits) fits the size cap.
-        let mut max_exponent = vec![0_u8];
-        max_exponent.extend([0xff; MAX_RSA_EXPONENT_BYTES]);
+        // 16384 bits with the largest allowed exponent, 2^33 - 1, fits the size cap.
+        let max_exponent = [0x01, 0xff, 0xff, 0xff, 0xff];
         let mut max_modulus = vec![0_u8];
         max_modulus.extend([0xff; MAX_RSA_BITS / 8]);
         rsa(&max_exponent, &max_modulus).unwrap();
@@ -374,7 +379,7 @@ pub(crate) mod tests {
         *even_modulus.last_mut().unwrap() = 0xfe;
         rsa(&[1, 0, 1], &even_modulus).unwrap_err();
         // A negative modulus, a needless leading zero, and an invalid exponent
-        // (missing, 1, even, or over 256 bits).
+        // (missing, 1, even, or over 2^33 - 1). 3 is the smallest allowed.
         rsa(&[1, 0, 1], &[0xff; 256]).unwrap_err();
         let mut padded = vec![0_u8, 0x7f];
         padded.extend([0xff; 256]);
@@ -382,8 +387,10 @@ pub(crate) mod tests {
         rsa(&[1, 0, 0], &modulus).unwrap_err();
         rsa(&[1], &modulus).unwrap_err();
         rsa(&[], &modulus).unwrap_err();
+        rsa(&[3], &modulus).unwrap();
+        rsa(&[0x02, 0x00, 0x00, 0x00, 0x01], &modulus).unwrap_err();
         let mut huge_exponent = vec![1_u8];
-        huge_exponent.extend([0xff; MAX_RSA_EXPONENT_BYTES]);
+        huge_exponent.extend([0xff; 32]);
         rsa(&huge_exponent, &modulus).unwrap_err();
         // An oversized payload is refused before decoding.
         let oversized = format!("ssh-ed25519 {}", "A".repeat(MAX_ENCODED_BYTES + 4));
