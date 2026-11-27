@@ -503,7 +503,8 @@ pub fn postgres_with_tls(
 ///
 /// # Errors
 ///
-/// Returns [`FormatError::InvalidPolicy`] if the host, port or a host key is not valid.
+/// Returns [`FormatError::InvalidPolicy`] if the host, port, user or host keys are not
+/// valid.
 pub fn ssh_key(
     host: &str,
     port: u16,
@@ -518,7 +519,8 @@ pub fn ssh_key(
 ///
 /// # Errors
 ///
-/// Returns [`FormatError::InvalidPolicy`] if the host, port or a host key is not valid.
+/// Returns [`FormatError::InvalidPolicy`] if the host, port, user or host keys are not
+/// valid.
 pub fn ssh_password(
     host: &str,
     port: u16,
@@ -1379,6 +1381,40 @@ mod tests {
         let policies = oauth_client(&oauth(OAuthClientAuth::ClientSecretPost)).unwrap();
         assert!(!policies.client.shared);
         assert!(policies.client.rules[0].require_form.is_empty());
+    }
+
+    #[test]
+    fn ssh_builders_pin_host_keys_and_refuse_invalid_inputs() {
+        use crate::policy::ssh::tests::{ED25519, P256};
+
+        let key_policy = ssh_key("sftp.example.com", 22, "ingest", &[ED25519, P256]).unwrap();
+        assert_eq!(key_policy.rules[0].inject, Inject::SshKey {});
+        assert!(matches!(
+            &key_policy.rules[0].destination,
+            Destination::Ssh {
+                host,
+                port: 22,
+                user: Part::Literal(user),
+                host_keys,
+            } if host.as_str() == "sftp.example.com" && user == "ingest" && host_keys.len() == 2
+        ));
+        let canonical = key_policy.canonical_json().unwrap();
+        assert_eq!(Policy::from_json(&canonical).unwrap(), key_policy);
+
+        let password_policy = ssh_password("sftp.example.com", 2222, "ingest", &[ED25519]).unwrap();
+        assert_eq!(password_policy.rules[0].inject, Inject::SshPassword {});
+        assert_eq!(password_policy.rules[0].destination.effective_port(), 2222);
+
+        for builder in [ssh_key, ssh_password] {
+            builder("*.example.com", 22, "u", &[ED25519]).unwrap_err();
+            builder("SFTP.example.com", 22, "u", &[ED25519]).unwrap_err();
+            builder("sftp.example.com", 0, "u", &[ED25519]).unwrap_err();
+            builder("sftp.example.com", 22, "", &[ED25519]).unwrap_err();
+            builder("sftp.example.com", 22, "a\nb", &[ED25519]).unwrap_err();
+            builder("sftp.example.com", 22, "u", &[]).unwrap_err();
+            builder("sftp.example.com", 22, "u", &[ED25519, ED25519]).unwrap_err();
+            builder("sftp.example.com", 22, "u", &["ssh-ed25519 AAAA"]).unwrap_err();
+        }
     }
 
     #[test]

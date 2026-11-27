@@ -478,8 +478,8 @@ struct RawDestination {
     user: Option<Part>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tls: Option<PgTls>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    allow_replication: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allow_replication: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_keys: Option<Vec<SshHostKey>>,
 }
@@ -512,7 +512,7 @@ impl TryFrom<RawDestination> for Destination {
                         "a Postgres destination needs a user",
                     ))?,
                     tls: raw.tls.unwrap_or_default(),
-                    allow_replication: raw.allow_replication,
+                    allow_replication: raw.allow_replication.unwrap_or(false),
                 });
             }
             "ssh" => {
@@ -521,7 +521,7 @@ impl TryFrom<RawDestination> for Destination {
                         "an SSH destination has no path prefix",
                     ));
                 }
-                if raw.databases.is_some() || raw.tls.is_some() || raw.allow_replication {
+                if raw.databases.is_some() || raw.tls.is_some() || raw.allow_replication.is_some() {
                     return Err(FormatError::InvalidPolicy(
                         "an SSH destination has Postgres options",
                     ));
@@ -544,7 +544,7 @@ impl TryFrom<RawDestination> for Destination {
         if raw.databases.is_some()
             || raw.user.is_some()
             || raw.tls.is_some()
-            || raw.allow_replication
+            || raw.allow_replication.is_some()
         {
             return Err(FormatError::InvalidPolicy(
                 "an HTTP destination has Postgres options",
@@ -583,7 +583,7 @@ impl From<Destination> for RawDestination {
                 databases: None,
                 user: None,
                 tls: None,
-                allow_replication: false,
+                allow_replication: None,
                 host_keys: None,
             },
             Destination::Postgres {
@@ -604,7 +604,7 @@ impl From<Destination> for RawDestination {
                 user: Some(user),
                 // The default is left out, so a policy has one canonical form.
                 tls: (tls != PgTls::VerifyFull).then_some(tls),
-                allow_replication,
+                allow_replication: allow_replication.then_some(true),
                 host_keys: None,
             },
             Destination::Ssh {
@@ -621,7 +621,7 @@ impl From<Destination> for RawDestination {
                 databases: None,
                 user: Some(user),
                 tls: None,
-                allow_replication: false,
+                allow_replication: None,
                 host_keys: Some(host_keys),
             },
         }

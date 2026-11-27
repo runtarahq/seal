@@ -13,6 +13,17 @@ const MIN_RSA_BITS: usize = 2048;
 /// The largest RSA host key a rule may pin, in bits: OpenSSH's own limit.
 const MAX_RSA_BITS: usize = 16384;
 
+/// The largest RSA public exponent a rule may pin, in bytes (256 bits, NIST SP 800-56B).
+const MAX_RSA_EXPONENT_BYTES: usize = 32;
+
+/// The largest valid host key wire encoding: a 16384-bit RSA key with a 256-bit
+/// exponent, each with a leading sign byte.
+const MAX_BLOB_BYTES: usize =
+    (4 + "ssh-rsa".len()) + (4 + 1 + MAX_RSA_EXPONENT_BYTES) + (4 + 1 + MAX_RSA_BITS / 8);
+
+/// The base64 length of [`MAX_BLOB_BYTES`], checked before decoding untrusted input.
+const MAX_ENCODED_BYTES: usize = MAX_BLOB_BYTES.div_ceil(3) * 4;
+
 /// The host key algorithms a rule may pin, with the curve each ECDSA one names.
 const ALGORITHMS: &[(&str, Option<(&str, usize)>)] = &[
     ("ssh-ed25519", None),
@@ -53,13 +64,6 @@ impl SshHostKey {
         let (algorithm, encoded) = written.split_once(' ').ok_or(FormatError::InvalidPolicy(
             "a host key is not `algorithm base64`",
         ))?;
-        let blob = STANDARD
-            .decode(encoded)
-            .map_err(|_| FormatError::InvalidPolicy("a host key is not valid base64"))?;
-        // The decoder forgives some spellings of the same bytes; a pinned key has one.
-        if STANDARD.encode(&blob) != encoded {
-            return Err(FormatError::InvalidPolicy("a host key is not normalised"));
-        }
         let curve = ALGORITHMS
             .iter()
             .find(|(name, _)| *name == algorithm)
@@ -67,6 +71,16 @@ impl SshHostKey {
                 "a host key's algorithm is not one a rule may pin",
             ))?
             .1;
+        if encoded.len() > MAX_ENCODED_BYTES {
+            return Err(FormatError::InvalidPolicy("a host key is too large"));
+        }
+        let blob = STANDARD
+            .decode(encoded)
+            .map_err(|_| FormatError::InvalidPolicy("a host key is not valid base64"))?;
+        // The decoder forgives some spellings of the same bytes; a pinned key has one.
+        if STANDARD.encode(&blob) != encoded {
+            return Err(FormatError::InvalidPolicy("a host key is not normalised"));
+        }
         check_blob(algorithm, curve, &blob)?;
         Ok(Self { written, blob })
     }
@@ -143,15 +157,25 @@ fn check_blob(
         _ => {
             let exponent = reader.mpint()?;
             let modulus = reader.mpint()?;
-            if exponent.is_empty() || exponent.last().is_some_and(|byte| byte % 2 == 0) {
+            if exponent == [1]
+                || exponent.len() > MAX_RSA_EXPONENT_BYTES
+                || exponent.last().is_some_and(|byte| byte % 2 == 0)
+            {
                 return Err(FormatError::InvalidPolicy(
                     "an RSA host key's exponent is not valid",
                 ));
             }
-            let bits = modulus.len() * 8
-                - modulus
-                    .first()
-                    .map_or(8, |byte| byte.leading_zeros() as usize);
+            if modulus.last().is_some_and(|byte| byte % 2 == 0) {
+                return Err(FormatError::InvalidPolicy(
+                    "an RSA host key's modulus is not valid",
+                ));
+            }
+            let bits = modulus.first().map_or(0, |byte| {
+                modulus
+                    .len()
+                    .saturating_mul(8)
+                    .saturating_sub(byte.leading_zeros() as usize)
+            });
             if !(MIN_RSA_BITS..=MAX_RSA_BITS).contains(&bits) {
                 return Err(FormatError::InvalidPolicy(
                     "an RSA host key has fewer than 2048 bits or more than 16384",
@@ -187,7 +211,7 @@ impl<'a> Reader<'a> {
         let not_canonical = FormatError::InvalidPolicy("a host key's integer is not canonical");
         let value = self.string()?;
         match value {
-            [] => Ok(value),
+            [] => Err(not_canonical),
             [first, ..] if first & 0x80 != 0 => Err(not_canonical),
             [0, rest @ ..] => match rest.first() {
                 Some(next) if next & 0x80 != 0 => Ok(rest),
@@ -332,19 +356,38 @@ pub(crate) mod tests {
         let mut modulus = vec![0_u8];
         modulus.extend([0xff; 256]);
         rsa(&[1, 0, 1], &modulus).unwrap();
+        // 16384 bits with the largest allowed exponent (256 bits) fits the size cap.
+        let mut max_exponent = vec![0_u8];
+        max_exponent.extend([0xff; MAX_RSA_EXPONENT_BYTES]);
+        let mut max_modulus = vec![0_u8];
+        max_modulus.extend([0xff; MAX_RSA_BITS / 8]);
+        rsa(&max_exponent, &max_modulus).unwrap();
         // 2047 bits.
         rsa(&[1, 0, 1], &[0x7f; 256]).unwrap_err();
         // 16385 bits.
         let mut large = vec![1_u8];
         large.extend([0xff; 2048]);
         rsa(&[1, 0, 1], &large).unwrap_err();
-        // A negative modulus, a needless leading zero, and an even or missing exponent.
+        // Empty modulus (zero) and even modulus.
+        rsa(&[1, 0, 1], &[]).unwrap_err();
+        let mut even_modulus = modulus.clone();
+        *even_modulus.last_mut().unwrap() = 0xfe;
+        rsa(&[1, 0, 1], &even_modulus).unwrap_err();
+        // A negative modulus, a needless leading zero, and an invalid exponent
+        // (missing, 1, even, or over 256 bits).
         rsa(&[1, 0, 1], &[0xff; 256]).unwrap_err();
         let mut padded = vec![0_u8, 0x7f];
         padded.extend([0xff; 256]);
         rsa(&[1, 0, 1], &padded).unwrap_err();
         rsa(&[1, 0, 0], &modulus).unwrap_err();
+        rsa(&[1], &modulus).unwrap_err();
         rsa(&[], &modulus).unwrap_err();
+        let mut huge_exponent = vec![1_u8];
+        huge_exponent.extend([0xff; MAX_RSA_EXPONENT_BYTES]);
+        rsa(&huge_exponent, &modulus).unwrap_err();
+        // An oversized payload is refused before decoding.
+        let oversized = format!("ssh-ed25519 {}", "A".repeat(MAX_ENCODED_BYTES + 4));
+        SshHostKey::new(oversized).unwrap_err();
     }
 
     #[test]

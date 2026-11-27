@@ -769,13 +769,26 @@ fn limits_merge_to_the_strictest() {
         .decide(&fields(&[
             (
                 "a",
-                limited("A", json!({ "idle_timeout_s": 30, "connect_timeout_s": 5 })),
+                limited(
+                    "A",
+                    json!({
+                        "idle_timeout_s": 30,
+                        "connect_timeout_s": 5,
+                        "pg_max_session_s": 1800,
+                        "ssh_max_session_s": 900
+                    }),
+                ),
             ),
             (
                 "b",
                 limited(
                     "B",
-                    json!({ "idle_timeout_s": 10, "buffer_cap_bytes": 100 }),
+                    json!({
+                        "idle_timeout_s": 10,
+                        "buffer_cap_bytes": 100,
+                        "pg_max_session_s": 600,
+                        "ssh_max_session_s": 300
+                    }),
                 ),
             ),
             (
@@ -788,6 +801,8 @@ fn limits_merge_to_the_strictest() {
     assert_eq!(plan.limits.connect_timeout_s, Some(5));
     assert_eq!(plan.limits.buffer_cap_bytes, Some(100));
     assert_eq!(plan.limits.first_byte_timeout_s, None);
+    assert_eq!(plan.limits.pg_max_session_s, Some(600));
+    assert_eq!(plan.limits.ssh_max_session_s, Some(300));
 }
 
 // Errors.

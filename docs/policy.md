@@ -140,7 +140,7 @@ client certificate's `server_name` take one host and no pattern.
 | `host_keys` | The host keys the server may prove it holds, from one to eight, each written as in `known_hosts` or a `.pub` file with no comment: the algorithm, one space, and the key in padded base64. A server that holds none of them is refused before any credential is sent. More than one lets a server change its key without the value being sealed again |
 
 A host key is `ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`,
-`ecdsa-sha2-nistp521`, or `ssh-rsa` of at least 2048 bits. A key is checked for its
+`ecdsa-sha2-nistp521`, or `ssh-rsa` of 2048 to 16384 bits. A key is checked for its
 structure and refused if it is not written in its one form, so the policy has one
 canonical form. `ssh-keyscan -t ed25519 sftp.example.com` prints a server's key; check
 it against the server's own copy, such as `ssh-keygen -lf
@@ -148,7 +148,8 @@ it against the server's own copy, such as `ssh-keygen -lf
 
 What a session can do once logged in, such as SFTP only, read-only, or within a
 directory, is for the server's configuration of the user, as a Postgres role's
-privileges are for the database.
+privileges are for the database. seal does not open SSH sessions yet, so a value
+sealed under an SSH policy is refused wherever it is presented.
 
 ## Injections
 

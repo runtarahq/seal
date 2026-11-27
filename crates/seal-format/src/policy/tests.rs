@@ -1722,12 +1722,17 @@ fn ssh_destinations_need_their_fields_and_no_others() {
         ("databases", json!(["a"])),
         ("tls", json!("unverified")),
         ("allow_replication", json!(true)),
+        ("allow_replication", json!(false)),
     ] {
         ssh(|r| r["destination"][option] = value).unwrap_err();
     }
-    // Host keys belong to SSH alone.
+    // Host keys belong to SSH alone, and allow_replication to Postgres alone.
     with_destination(json!({ "scheme": "https", "host": "a.example.com", "host_keys": [ED25519] }))
         .unwrap_err();
+    with_destination(
+        json!({ "scheme": "https", "host": "a.example.com", "allow_replication": false }),
+    )
+    .unwrap_err();
     postgres(|d| d["host_keys"] = json!([ED25519])).unwrap_err();
 }
 
