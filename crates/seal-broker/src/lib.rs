@@ -19,6 +19,7 @@ pub mod pg;
 mod presign;
 pub mod relay;
 pub mod response_seal;
+pub mod ssh;
 pub mod target;
 pub mod verify;
 
