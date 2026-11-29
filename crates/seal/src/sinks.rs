@@ -178,6 +178,9 @@ mod tests {
             verified: None,
             expires_s: None,
             policies: Vec::new(),
+            command: None,
+            exit_status: None,
+            exit_signal: None,
         }
     }
 

@@ -1,16 +1,18 @@
 //! An SSH server for tests, made with russh: it checks a login by key or password,
 //! grants the `sftp` subsystem, and echoes what the channel carries in place of SFTP.
+//! It also runs a few made-up commands, which [`Connection::exec_request`] lists.
 //! It records what it saw, and can be set up to refuse, offer other algorithms, or try
 //! to open channels toward its client.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::keys::{PrivateKey, PublicKey};
 use russh::server::{self, Auth, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
-use russh::{Channel, ChannelId, Preferred};
+use russh::{Channel, ChannelId, Preferred, Sig};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -25,6 +27,13 @@ pub struct Seen {
     pub subsystems: Vec<String>,
     /// Whether each channel the server tried to open toward seal was opened.
     pub opened_toward_seal: Vec<bool>,
+    /// Every command asked for.
+    pub commands: Vec<String>,
+    /// Every signal sent to a command, by name.
+    pub signals: Vec<String>,
+    /// Every channel request other than a subsystem or a command, such as a terminal,
+    /// an environment variable or agent forwarding.
+    pub other_requests: Vec<&'static str>,
 }
 
 /// How the server is set up.
@@ -127,6 +136,7 @@ impl MockSsh {
                     let handler = Connection {
                         setup: Arc::clone(&setup),
                         seen: Arc::clone(&seen),
+                        running: HashMap::new(),
                     };
                     let config = Arc::clone(&config);
                     tokio::spawn(async move {
@@ -150,9 +160,20 @@ impl MockSsh {
     }
 }
 
-struct Connection {
+/// A server connection.
+pub struct Connection {
     setup: Arc<Setup>,
     seen: Arc<Mutex<Seen>>,
+    /// Commands running on a channel, which end when their input does or on a signal.
+    running: HashMap<ChannelId, Running>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Running {
+    /// Echoes its input, and exits 0 at its end.
+    Cat,
+    /// Ignores its input, and ends only on a signal.
+    Sleep,
 }
 
 impl Connection {
@@ -266,13 +287,143 @@ impl server::Handler for Connection {
         session.data(channel, bytes::Bytes::copy_from_slice(data))
     }
 
-    /// As `sftp-server` does, the subsystem ends when its input does.
+    /// As `sftp-server` does, the subsystem ends when its input does, and so does `cat`.
     async fn channel_eof(
         &mut self,
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        session.eof(channel)?;
-        session.close(channel)
+        match self.running.get(&channel) {
+            Some(Running::Sleep) => Ok(()),
+            Some(Running::Cat) => {
+                session.exit_status_request(channel, 0)?;
+                finish(session, channel)
+            }
+            None => finish(session, channel),
+        }
     }
+
+    /// The commands it knows:
+    ///
+    /// - `echo TEXT`: TEXT and a newline, then exit 0;
+    /// - `fail N`: `oops` and a newline on error output, then exit N;
+    /// - `big N`: N bytes of `x`, then exit 0;
+    /// - `cat`: its input echoed, then exit 0 at the input's end;
+    /// - `kill`: ended by `KILL`;
+    /// - `sleep`: nothing, until a signal ends it;
+    /// - `refuse`: the request refused.
+    ///
+    /// Anything else exits 127.
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let command = String::from_utf8_lossy(data).into_owned();
+        self.seen.lock().unwrap().commands.push(command.clone());
+        let (name, argument) = command.split_once(' ').unwrap_or((command.as_str(), ""));
+        if name == "refuse" {
+            return session.channel_failure(channel);
+        }
+        session.channel_success(channel)?;
+        match name {
+            "echo" => {
+                session.data(channel, format!("{argument}\n").into_bytes())?;
+                session.exit_status_request(channel, 0)?;
+                finish(session, channel)
+            }
+            "fail" => {
+                session.extended_data(channel, 1, b"oops\n".to_vec())?;
+                session.exit_status_request(channel, argument.parse().unwrap_or(1))?;
+                finish(session, channel)
+            }
+            "big" => {
+                let mut left: usize = argument.parse().unwrap_or(0);
+                while left > 0 {
+                    let chunk = left.min(32 * 1024);
+                    session.data(channel, vec![b'x'; chunk])?;
+                    left -= chunk;
+                }
+                session.exit_status_request(channel, 0)?;
+                finish(session, channel)
+            }
+            "cat" => {
+                self.running.insert(channel, Running::Cat);
+                Ok(())
+            }
+            "kill" => {
+                session.exit_signal_request(channel, Sig::KILL, false, "", "")?;
+                finish(session, channel)
+            }
+            "sleep" => {
+                self.running.insert(channel, Running::Sleep);
+                Ok(())
+            }
+            _ => {
+                session.exit_status_request(channel, 127)?;
+                finish(session, channel)
+            }
+        }
+    }
+
+    async fn signal(
+        &mut self,
+        channel: ChannelId,
+        signal: Sig,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let name = match &signal {
+            Sig::TERM => "TERM".to_owned(),
+            Sig::KILL => "KILL".to_owned(),
+            other => format!("{other:?}"),
+        };
+        self.seen.lock().unwrap().signals.push(name);
+        if self.running.remove(&channel).is_some() {
+            session.exit_signal_request(channel, signal, false, "", "")?;
+            finish(session, channel)?;
+        }
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.lock().unwrap().other_requests.push("pty");
+        session.channel_failure(channel)
+    }
+
+    async fn env_request(
+        &mut self,
+        channel: ChannelId,
+        _variable_name: &str,
+        _variable_value: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.lock().unwrap().other_requests.push("env");
+        session.channel_failure(channel)
+    }
+
+    async fn agent_request(
+        &mut self,
+        _channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.seen.lock().unwrap().other_requests.push("agent");
+        Ok(false)
+    }
+}
+
+/// Ends a channel, as a command's end does.
+fn finish(session: &mut Session, channel: ChannelId) -> Result<(), russh::Error> {
+    session.eof(channel)?;
+    session.close(channel)
 }

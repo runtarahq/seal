@@ -387,6 +387,9 @@ impl Broker {
             verified: None,
             expires_s: None,
             policies: Vec::new(),
+            command: None,
+            exit_status: None,
+            exit_signal: None,
         };
         match self.prepare_session(request, &mut record).await {
             Ok(session) => Ok(session),
@@ -548,6 +551,12 @@ impl Broker {
             verified: None,
             expires_s: None,
             policies: Vec::new(),
+            command: match &request.channel {
+                SshChannel::Exec(command) => Some(command.clone()),
+                SshChannel::Sftp => None,
+            },
+            exit_status: None,
+            exit_signal: None,
         };
         match self.prepare_ssh_session(request, &mut record).await {
             Ok(session) => Ok(session),
@@ -576,6 +585,9 @@ impl Broker {
             channel,
             ..
         } = request;
+        if let SshChannel::Exec(command) = &channel {
+            check_command(command)?;
+        }
         let (secrets, policies, _) = self.open_all(&keyset, &item, &sealed).await?;
         let names: BTreeSet<FieldName> = plain.keys().cloned().collect();
         let plan = decide(
@@ -940,6 +952,9 @@ impl Broker {
             verified: None,
             expires_s: None,
             policies: Vec::new(),
+            command: None,
+            exit_status: None,
+            exit_signal: None,
         }
     }
 
@@ -1563,6 +1578,33 @@ fn remove_headers_repeating(headers: &mut HeaderMap, secret: &[u8]) {
     for name in names {
         headers.remove(name);
     }
+}
+
+/// The longest SSH command seal sends. A longer script goes on the command's input.
+pub const MAX_SSH_COMMAND: usize = 4096;
+
+/// A command seal will send: not empty, within [`MAX_SSH_COMMAND`], and without a NUL,
+/// which the server's shell would cut it at. What it does is the server's to allow.
+fn check_command(command: &str) -> Result<(), BrokerError> {
+    if command.is_empty() {
+        return Err(BrokerError::new(
+            ErrorCode::BadRequest,
+            "the command is empty",
+        ));
+    }
+    if command.len() > MAX_SSH_COMMAND {
+        return Err(BrokerError::new(
+            ErrorCode::BadRequest,
+            "the command is longer than 4096 bytes",
+        ));
+    }
+    if command.contains('\0') {
+        return Err(BrokerError::new(
+            ErrorCode::BadRequest,
+            "the command holds a NUL",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

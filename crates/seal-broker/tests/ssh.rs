@@ -14,7 +14,7 @@ use std::time::Duration;
 use russh::keys::{PrivateKey, PublicKey};
 use russh::{Preferred, cipher, kex};
 use seal_broker::audit::Outcome;
-use seal_broker::ssh::session::SshChannel;
+use seal_broker::ssh::session::{SshChannel, SshExit};
 use seal_broker::{BrokerError, ErrorCode, SshConnectRequest};
 use seal_format::{Envelope, Policy};
 use seal_testkit::mock_ssh::{MockSsh, Setup};
@@ -511,4 +511,320 @@ async fn a_session_never_run_is_recorded_as_cancelled() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].outcome, Outcome::Cancelled);
     assert_eq!(harness.connects(), 0);
+}
+
+fn exec_request(server: &MockSsh, value: &Envelope, command: &str) -> SshConnectRequest {
+    SshConnectRequest {
+        channel: SshChannel::Exec(command.to_owned()),
+        ..request(server, "key", value)
+    }
+}
+
+/// A command's session as the caller has it: its input and output, its error output,
+/// what stops it, and how it ended.
+struct Command {
+    io: DuplexStream,
+    stderr: DuplexStream,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: JoinHandle<Result<SshExit, BrokerError>>,
+}
+
+impl Command {
+    async fn output(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (read_out, read_err) = tokio::join!(
+            self.io.read_to_end(&mut out),
+            self.stderr.read_to_end(&mut err)
+        );
+        read_out.unwrap();
+        read_err.unwrap();
+        (out, err)
+    }
+
+    async fn exit(self) -> Result<SshExit, BrokerError> {
+        tokio::time::timeout(Duration::from_secs(5), self.task)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+async fn command(harness: &Harness, request: SshConnectRequest) -> Command {
+    let session = harness.broker.open_ssh_session(request).await.unwrap();
+    let (io, seal_end) = tokio::io::duplex(1 << 16);
+    let (stderr, seal_stderr) = tokio::io::duplex(1 << 16);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(session.run_exec(seal_end, seal_stderr, async move {
+        // Only a stop sent stops it: a dropped sender is a caller that finished.
+        if stopped.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }));
+    Command {
+        io,
+        stderr,
+        stop: Some(stop),
+        task,
+    }
+}
+
+#[tokio::test]
+async fn a_command_runs_and_its_output_error_output_and_status_come_back() {
+    let server = MockSsh::start(setup()).await;
+    let harness = harness();
+    let key = harness.seal(
+        "key",
+        fixture!("user_ed25519").as_bytes(),
+        &key_policy(&server),
+    );
+
+    let mut run = command(&harness, exec_request(&server, &key, "echo hello")).await;
+    assert_eq!(run.output().await, (b"hello\n".to_vec(), Vec::new()));
+    assert_eq!(run.exit().await.unwrap(), SshExit::Status(0));
+
+    let mut run = command(&harness, exec_request(&server, &key, "fail 3")).await;
+    assert_eq!(run.output().await, (Vec::new(), b"oops\n".to_vec()));
+    assert_eq!(run.exit().await.unwrap(), SshExit::Status(3));
+
+    let records = harness.audit.all();
+    let ended: Vec<_> = records
+        .iter()
+        .filter(|record| record.outcome != Outcome::Started)
+        .collect();
+    assert_eq!(ended.len(), 2);
+    assert_eq!(ended[0].method, "exec");
+    assert_eq!(ended[0].command.as_deref(), Some("echo hello"));
+    assert_eq!(ended[0].exit_status, Some(0));
+    assert_eq!(ended[0].bytes_out, 6);
+    assert_eq!(ended[1].exit_status, Some(3));
+    assert_eq!(
+        ended[1].outcome,
+        Outcome::Ok,
+        "a status is the command's, not seal's"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record.outcome == Outcome::Started)
+            .count(),
+        2
+    );
+    server.seen(|seen| {
+        assert_eq!(seen.commands, ["echo hello", "fail 3"]);
+        assert!(seen.subsystems.is_empty());
+        // No terminal, no environment and no agent: the command alone.
+        assert!(seen.other_requests.is_empty());
+    });
+}
+
+#[tokio::test]
+async fn a_command_reads_its_input_to_the_end() {
+    let server = MockSsh::start(setup()).await;
+    let harness = harness();
+    let key = harness.seal(
+        "key",
+        fixture!("user_ed25519").as_bytes(),
+        &key_policy(&server),
+    );
+    let mut run = command(&harness, exec_request(&server, &key, "cat")).await;
+    let input = vec![5_u8; 200_000];
+    let (mut reader, mut writer) = tokio::io::split(&mut run.io);
+    let (written, echoed) = tokio::join!(
+        async {
+            writer.write_all(&input).await.unwrap();
+            // The end of the caller's input is the command's.
+            writer.shutdown().await.unwrap();
+        },
+        async {
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).await.unwrap();
+            out
+        }
+    );
+    let () = written;
+    assert_eq!(echoed, input);
+    assert_eq!(run.exit().await.unwrap(), SshExit::Status(0));
+    assert_eq!(harness.audit.last().bytes_in, 200_000);
+    assert_eq!(harness.audit.last().bytes_out, 200_000);
+}
+
+#[tokio::test]
+async fn a_command_a_signal_ends_says_which() {
+    let server = MockSsh::start(setup()).await;
+    let harness = harness();
+    let key = harness.seal(
+        "key",
+        fixture!("user_ed25519").as_bytes(),
+        &key_policy(&server),
+    );
+    let run = command(&harness, exec_request(&server, &key, "kill")).await;
+    assert_eq!(
+        run.exit().await.unwrap(),
+        SshExit::Signal("KILL".to_owned())
+    );
+    let record = harness.audit.last();
+    assert_eq!(record.exit_signal.as_deref(), Some("KILL"));
+    assert_eq!(record.exit_status, None);
+}
+
+#[tokio::test]
+async fn a_command_the_server_refuses_is_refused() {
+    let server = MockSsh::start(setup()).await;
+    let harness = harness();
+    let key = harness.seal(
+        "key",
+        fixture!("user_ed25519").as_bytes(),
+        &key_policy(&server),
+    );
+    let run = command(&harness, exec_request(&server, &key, "refuse")).await;
+    let error = run.exit().await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::PolicyDenied);
+    assert_eq!(harness.audit.last().outcome, Outcome::Failed);
+}
+
+#[tokio::test]
+async fn a_command_the_caller_leaves_is_sent_term() {
+    let server = MockSsh::start(setup()).await;
+    let harness = harness();
+    let key = harness.seal(
+        "key",
+        fixture!("user_ed25519").as_bytes(),
+        &key_policy(&server),
+    );
+    let mut run = command(&harness, exec_request(&server, &key, "sleep")).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while harness.audit.all().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    run.stop.take().unwrap().send(()).unwrap();
+    run.exit().await.unwrap_err();
+    signalled(&server).await;
+    assert_eq!(harness.audit.last().outcome, Outcome::Cancelled);
+}
+
+#[tokio::test]
+async fn a_quiet_command_outlasts_the_idle_timeout_but_not_the_session_limit() {
+    let server = MockSsh::start(setup()).await;
+    let mut options = Options::default();
+    options.network.private_rule_cidrs = vec!["127.0.0.0/8".parse().unwrap()];
+    options.limits.connect_timeout = Duration::from_secs(5);
+    options.limits.idle_timeout = Duration::from_millis(100);
+    options.limits.ssh_max_session = Duration::from_millis(1500);
+    let harness = Harness::with(options);
+    let key = harness.seal(
+        "key",
+        fixture!("user_ed25519").as_bytes(),
+        &key_policy(&server),
+    );
+    let started = tokio::time::Instant::now();
+    let run = command(&harness, exec_request(&server, &key, "sleep")).await;
+    let error = run.exit().await.unwrap_err();
+    assert!(
+        started.elapsed() >= Duration::from_millis(1400),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(error.code(), ErrorCode::UpstreamTimeout);
+    signalled(&server).await;
+}
+
+/// Waits for the server to have been sent `TERM`, and nothing else.
+async fn signalled(server: &MockSsh) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.seen(|seen| seen.signals.is_empty()) {
+        assert!(tokio::time::Instant::now() < deadline, "no signal");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.seen(|seen| assert_eq!(seen.signals, ["TERM"]));
+}
+
+#[tokio::test]
+async fn a_command_seal_will_not_send_is_refused_before_any_connection() {
+    let server = MockSsh::start(setup()).await;
+    let harness = harness();
+    let key = harness.seal(
+        "key",
+        fixture!("user_ed25519").as_bytes(),
+        &key_policy(&server),
+    );
+    for command in [String::new(), "x".repeat(4097), "echo a\0b".to_owned()] {
+        let error = harness
+            .broker
+            .open_ssh_session(exec_request(&server, &key, &command))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::BadRequest);
+    }
+    harness
+        .broker
+        .open_ssh_session(exec_request(&server, &key, &"x".repeat(4096)))
+        .await
+        .unwrap();
+    assert_eq!(harness.connects(), 0);
+}
+
+#[tokio::test]
+async fn a_large_output_is_relayed_and_counted() {
+    let server = MockSsh::start(setup()).await;
+    let harness = harness();
+    let key = harness.seal(
+        "key",
+        fixture!("user_ed25519").as_bytes(),
+        &key_policy(&server),
+    );
+    let mut run = command(&harness, exec_request(&server, &key, "big 3000000")).await;
+    let (out, _) = run.output().await;
+    assert_eq!(out.len(), 3_000_000);
+    assert_eq!(run.exit().await.unwrap(), SshExit::Status(0));
+    assert_eq!(harness.audit.last().bytes_out, 3_000_000);
+}
+
+#[tokio::test]
+async fn an_sftp_session_and_a_command_run_only_their_own_way() {
+    let server = MockSsh::start(setup()).await;
+    let harness = harness();
+    let key = harness.seal(
+        "key",
+        fixture!("user_ed25519").as_bytes(),
+        &key_policy(&server),
+    );
+    let session = harness
+        .broker
+        .open_ssh_session(exec_request(&server, &key, "echo hi"))
+        .await
+        .unwrap();
+    let (_caller, seal_end) = tokio::io::duplex(1024);
+    assert_eq!(
+        session.run(seal_end).await.unwrap_err().code(),
+        ErrorCode::Internal
+    );
+    assert_eq!(harness.connects(), 0);
+}
+
+#[tokio::test]
+async fn output_the_caller_does_not_take_does_not_stop_the_command() {
+    let server = MockSsh::start(setup()).await;
+    let harness = harness();
+    let key = harness.seal(
+        "key",
+        fixture!("user_ed25519").as_bytes(),
+        &key_policy(&server),
+    );
+    let run = command(&harness, exec_request(&server, &key, "big 500000")).await;
+    let Command {
+        io,
+        stderr,
+        task,
+        stop,
+        ..
+    } = run;
+    drop((io, stderr));
+    let exit = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit.unwrap(), SshExit::Status(0));
+    drop(stop);
+    server.seen(|seen| assert!(seen.signals.is_empty()));
 }

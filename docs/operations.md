@@ -569,10 +569,13 @@ is someone guessing. A `presign` record has `expires_s`, how long the URL lasts:
 done with a URL afterwards never reaches seal. An `admit` record has `policies`, each
 field with the digest of the policy it was to be sealed under, as `field=digest`: it
 says afterwards which policy a secret was given, and a refused one what was asked for.
-Never headers, bodies, query strings or values. With `on_failure = "fail_closed"`, a record
+An SSH record has `method` `sftp` or `exec`, and for a command, `command` as the caller
+sent it and how it ended, `exit_status` or `exit_signal`. A command is the one text a
+caller writes into a record: an application passes its own secrets to a command on its
+input, never in it. Never headers, bodies, query strings or values. With `on_failure = "fail_closed"`, a record
 that cannot be written fails the request rather than leave it unaudited.
 
-A Postgres session leaves two records: one with outcome `started` when it has logged in,
+A Postgres or SSH session leaves two records: one with outcome `started` when it has logged in,
 before the caller can use it, and one with what it did when it ends. A session may last
 hours, and the first says that it happened even if seal is killed before the second.
 When seal is told to stop it waits `limits.shutdown_grace` for requests under way, then

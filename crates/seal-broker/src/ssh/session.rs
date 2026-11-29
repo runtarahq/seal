@@ -5,22 +5,28 @@
 //! of algorithms, and goes on only if the server proves it holds one of the rule's pinned
 //! host keys: nothing about the credential leaves seal before that. It logs in with the
 //! sealed key, signing with `ring`, or the sealed password, then opens the one channel
-//! the caller asked for. The caller gets that channel's bytes and nothing else: no other
-//! channel, and none the server opens toward seal, such as a forwarded agent, X11 or a
-//! remote port forward, is ever accepted.
+//! the caller asked for: the `sftp` subsystem, or one command. The caller gets that
+//! channel's bytes and nothing else: no other channel, and none the server opens toward
+//! seal, such as a forwarded agent, X11 or a remote port forward, is ever accepted.
+//!
+//! What the user may do there, such as which commands it may run, is for the server's
+//! configuration of the user, not for seal.
 
 use std::borrow::Cow;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use russh::client::{self, AuthResult, Handle};
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKeyOrCertificate};
 use russh::{
-    ChannelMsg, ChannelOpenFailure, Disconnect, Names, Preferred, Signer, cipher, compression, kex,
-    mac,
+    ChannelMsg, ChannelOpenFailure, Disconnect, Names, Preferred, Sig, Signer, cipher, compression,
+    kex, mac,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -61,22 +67,44 @@ const MACS: &[mac::Name] = &[mac::HMAC_SHA512_ETM, mac::HMAC_SHA256_ETM];
 
 const NO_COMPRESSION: &[compression::Name] = &[compression::NONE];
 
+/// How often a command's session asks the server whether it is there. A command may
+/// run for a long time without a byte either way, so its session is held to the
+/// server answering, not to bytes moving.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How many keepalives in a row may go unanswered before a command's session ends.
+const KEEPALIVE_MAX: usize = 3;
+
 /// The channel a session opens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SshChannel {
     /// The `sftp` subsystem. The caller speaks SFTP over the session's bytes.
     Sftp,
+    /// One command, as the server's shell for the user runs it. The caller's bytes are
+    /// its input and its output; its error output and how it ended come apart. It runs
+    /// whatever the server lets the user run: seal does not choose commands.
+    Exec(String),
 }
 
 impl SshChannel {
     /// The channel's name, for the audit record.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Sftp => "sftp",
+            Self::Exec(_) => "exec",
         }
     }
+}
+
+/// How a command ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SshExit {
+    /// It exited with this status.
+    Status(u32),
+    /// A signal ended it, named as SSH names signals, such as `KILL`.
+    Signal(String),
 }
 
 /// What a session logs in with. Each is dropped, and so wiped, once the login is over.
@@ -142,6 +170,169 @@ struct Progress {
     contacted: bool,
     caller_to_server: u64,
     server_to_caller: u64,
+    /// The caller went away before the command ended.
+    stopped: bool,
+}
+
+/// What a command's session has besides the caller's stream.
+struct Exec<'a> {
+    stderr: &'a mut (dyn AsyncWrite + Unpin + Send),
+    stop: Pin<&'a mut (dyn Future<Output = ()> + Send)>,
+}
+
+/// A session with its channel open.
+struct Opened {
+    handle: Handle<Pinned>,
+    channel: russh::Channel<client::Msg>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    /// Set if the server stopped answering keepalives.
+    keepalive_lost: Arc<AtomicBool>,
+}
+
+/// Why a command's relay stopped before the command ended.
+enum Interrupted {
+    /// The caller went away.
+    CallerGone,
+    /// The session reached its limit.
+    Limit,
+}
+
+/// Relays a command: the caller's bytes to its input, its output to the caller and its
+/// error output to `stderr`, until the server closes the channel. Returns how the
+/// command ended, or `None` if the server never said. If `stop` resolves or the session
+/// reaches its limit first, the command is sent `TERM`.
+async fn exec_relay<C>(
+    caller: &mut C,
+    exec: Exec<'_>,
+    channel: russh::Channel<client::Msg>,
+    max_session: Duration,
+    progress: &mut Progress,
+) -> Result<Option<SshExit>, BrokerError>
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let Exec { stderr, stop } = exec;
+    let (mut reader, writer) = channel.split();
+    let (mut from_caller, mut to_caller) = tokio::io::split(caller);
+    let sent = AtomicU64::new(0);
+    let received = AtomicU64::new(0);
+    let input = async {
+        let mut stdin = writer.make_writer();
+        let mut buffer = vec![0; 32 * 1024];
+        loop {
+            match from_caller.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    if stdin.write_all(&buffer[..read]).await.is_err() {
+                        break;
+                    }
+                    sent.fetch_add(read as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        let _ = stdin.flush().await;
+        // The caller is done: the command sees the end of its input.
+        let _ = writer.eof().await;
+        std::future::pending::<()>().await;
+    };
+    let output = async {
+        let mut exit = None;
+        // Output the caller no longer takes, such as error output it never reads, is
+        // dropped, so that the command is not held up by it: only `stop` ends a command.
+        let (mut taking_out, mut taking_err) = (true, true);
+        loop {
+            match reader.wait().await {
+                Some(ChannelMsg::Data { data }) => {
+                    received.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    if taking_out {
+                        taking_out = to_caller.write_all(&data).await.is_ok();
+                    }
+                }
+                // The only extended data SSH defines is error output.
+                Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                    received.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    if taking_err {
+                        taking_err = stderr.write_all(&data).await.is_ok();
+                    }
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    exit = Some(SshExit::Status(exit_status));
+                }
+                Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                    exit = Some(SshExit::Signal(signal_text(&signal_name)));
+                }
+                Some(ChannelMsg::Eof) => {
+                    let _ = to_caller.flush().await;
+                    let _ = stderr.flush().await;
+                }
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+        let _ = to_caller.shutdown().await;
+        let _ = stderr.shutdown().await;
+        Ok::<_, Interrupted>(exit)
+    };
+    // Its input never ends it: after the input's end, it waits for the output.
+    tokio::pin!(input, output);
+    let ended = tokio::select! {
+        ended = &mut output => ended,
+        () = &mut input => Err(Interrupted::CallerGone),
+        () = stop => Err(Interrupted::CallerGone),
+        () = tokio::time::sleep(max_session) => Err(Interrupted::Limit),
+    };
+    progress.caller_to_server = sent.load(Ordering::Relaxed);
+    progress.server_to_caller = received.load(Ordering::Relaxed);
+    match ended {
+        Ok(exit) => Ok(exit),
+        Err(interrupted) => {
+            // OpenSSH passes the signal on to the command; the channel closes after.
+            let _ = writer.signal(Sig::TERM).await;
+            match interrupted {
+                Interrupted::CallerGone => {
+                    progress.stopped = true;
+                    Err(BrokerError::new(
+                        ErrorCode::UpstreamReset,
+                        "the caller went away before the command ended",
+                    ))
+                }
+                Interrupted::Limit => Err(BrokerError::new(
+                    ErrorCode::UpstreamTimeout,
+                    "the session reached its limit",
+                )),
+            }
+        }
+    }
+}
+
+/// A signal's name as the audit record and the caller see it. A name the server makes
+/// up is kept only if it looks like one.
+fn signal_text(signal: &Sig) -> String {
+    let name = match signal {
+        Sig::ABRT => "ABRT",
+        Sig::ALRM => "ALRM",
+        Sig::FPE => "FPE",
+        Sig::HUP => "HUP",
+        Sig::ILL => "ILL",
+        Sig::INT => "INT",
+        Sig::KILL => "KILL",
+        Sig::PIPE => "PIPE",
+        Sig::QUIT => "QUIT",
+        Sig::SEGV => "SEGV",
+        Sig::TERM => "TERM",
+        Sig::USR1 => "USR1",
+        Sig::Custom(name)
+            if !name.is_empty()
+                && name.len() <= 32
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
+        {
+            name.as_str()
+        }
+        Sig::Custom(_) => "unknown",
+    };
+    name.to_owned()
 }
 
 impl SshSession {
@@ -164,19 +355,82 @@ impl SshSession {
     ///
     /// Why it was refused or ended early. Before the channel is open the caller's stream
     /// is closed with nothing written to it.
-    pub async fn run<C>(mut self, caller: C) -> Result<(), BrokerError>
+    pub async fn run<C>(self, caller: C) -> Result<(), BrokerError>
+    where
+        C: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        if !matches!(self.channel, SshChannel::Sftp) {
+            return Err(BrokerError::new(
+                ErrorCode::Internal,
+                "a command's session runs with run_exec",
+            ));
+        }
+        self.finish(caller, None).await.map(|_| ())
+    }
+
+    /// Runs a command's session until the command ends. The caller's stream is its input
+    /// and its output: closing the stream's write side ends the input, as end of file.
+    /// Its error output goes to `stderr`. Output the caller stops taking is dropped,
+    /// and the command goes on. If `stop` resolves first, because the caller went away,
+    /// the command is sent `TERM` and the session ends, recorded as cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Why it was refused or ended early, including the caller stopping it. Before the
+    /// command starts the caller's stream is closed with nothing written to it.
+    pub async fn run_exec<C, E, S>(
+        self,
+        caller: C,
+        mut stderr: E,
+        stop: S,
+    ) -> Result<SshExit, BrokerError>
+    where
+        C: AsyncRead + AsyncWrite + Unpin + Send,
+        E: AsyncWrite + Unpin + Send,
+        S: Future<Output = ()> + Send,
+    {
+        if !matches!(self.channel, SshChannel::Exec(_)) {
+            return Err(BrokerError::new(
+                ErrorCode::Internal,
+                "an SFTP session runs with run",
+            ));
+        }
+        tokio::pin!(stop);
+        let exec = Exec {
+            stderr: &mut stderr,
+            stop: stop.as_mut(),
+        };
+        self.finish(caller, Some(exec))
+            .await?
+            .ok_or_else(|| BrokerError::new(ErrorCode::Internal, "the command has no exit"))
+    }
+
+    /// Drives the session and writes its record, however it ends.
+    async fn finish<C>(
+        mut self,
+        caller: C,
+        exec: Option<Exec<'_>>,
+    ) -> Result<Option<SshExit>, BrokerError>
     where
         C: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let mut caller = caller;
         let mut progress = Progress::default();
-        let result = self.drive(&mut caller, &mut progress).await;
+        let result = self.drive(&mut caller, exec, &mut progress).await;
         if let Some(mut record) = self.record.take() {
             record.bytes_in = progress.caller_to_server;
             record.bytes_out = progress.server_to_caller;
             record.ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             match &result {
-                Ok(()) => record.outcome = Outcome::Ok,
+                Ok(exit) => {
+                    record.outcome = Outcome::Ok;
+                    match exit {
+                        Some(SshExit::Status(status)) => record.exit_status = Some(*status),
+                        Some(SshExit::Signal(signal)) => record.exit_signal = Some(signal.clone()),
+                        None => {}
+                    }
+                }
+                Err(_) if progress.stopped => record.outcome = Outcome::Cancelled,
                 Err(error) => {
                     record.outcome = if progress.contacted {
                         Outcome::Failed
@@ -193,7 +447,12 @@ impl SshSession {
         result
     }
 
-    async fn drive<C>(&mut self, caller: &mut C, progress: &mut Progress) -> Result<(), BrokerError>
+    async fn drive<C>(
+        &mut self,
+        caller: &mut C,
+        exec: Option<Exec<'_>>,
+        progress: &mut Progress,
+    ) -> Result<Option<SshExit>, BrokerError>
     where
         C: AsyncRead + AsyncWrite + Unpin + Send,
     {
@@ -212,7 +471,12 @@ impl SshSession {
                     "the SSH server did not open the session in time",
                 )
             })?;
-        let (handle, channel, _permit) = opened?;
+        let Opened {
+            handle,
+            channel,
+            permit: _permit,
+            keepalive_lost,
+        } = opened?;
 
         // The session is the caller's from here, for as long as it lasts, so it is
         // recorded before the caller can use it: the record of its end may be hours
@@ -229,32 +493,40 @@ impl SshSession {
             let _ = opened.send(());
         }
 
+        if let Some(exec) = exec {
+            let ended = exec_relay(caller, exec, channel, self.relay.max_session, progress).await;
+            let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+            return match ended {
+                Ok(Some(exit)) => Ok(Some(exit)),
+                Ok(None) if keepalive_lost.load(Ordering::Acquire) => Err(BrokerError::new(
+                    ErrorCode::UpstreamTimeout,
+                    "the SSH server stopped answering",
+                )),
+                Ok(None) => Err(BrokerError::new(
+                    ErrorCode::UpstreamReset,
+                    "the SSH server closed the channel without saying how the command ended",
+                )),
+                Err(error) => Err(error),
+            };
+        }
         let relayed = relay(caller, channel.into_stream(), self.relay).await;
         progress.caller_to_server = relayed.caller_to_server;
         progress.server_to_caller = relayed.server_to_caller;
         let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
-        relayed.result
+        relayed.result.map(|()| None)
     }
 
     /// Connects, checks the host key, logs in and opens the channel.
-    async fn open(
-        &self,
-        credential: Credential,
-    ) -> Result<
-        (
-            Handle<Pinned>,
-            russh::Channel<client::Msg>,
-            tokio::sync::OwnedSemaphorePermit,
-        ),
-        BrokerError,
-    > {
+    async fn open(&self, credential: Credential) -> Result<Opened, BrokerError> {
         let addresses = self
             .client
             .permitted_host_addresses(&self.host, self.port, self.allow_private)
             .await?;
         let (stream, permit) = self.connect_any(&addresses).await?;
+        let keepalive_lost = Arc::new(AtomicBool::new(false));
         let handler = Pinned {
             host_keys: self.host_keys.clone(),
+            keepalive_lost: Arc::clone(&keepalive_lost),
         };
         let mut handle = client::connect_stream(Arc::new(self.config()), stream, handler)
             .await
@@ -306,20 +578,26 @@ impl SshSession {
                 "the SSH server refused a session channel",
             )
         })?;
-        match self.channel {
-            SshChannel::Sftp => channel
-                .request_subsystem(true, "sftp")
-                .await
-                .map_err(|_| BrokerError::new(ErrorCode::UpstreamReset, "the SSH server closed"))?,
-        }
+        let refused = match &self.channel {
+            SshChannel::Sftp => {
+                channel.request_subsystem(true, "sftp").await.map_err(|_| {
+                    BrokerError::new(ErrorCode::UpstreamReset, "the SSH server closed")
+                })?;
+                "the SSH server does not offer SFTP to this user"
+            }
+            SshChannel::Exec(command) => {
+                // No terminal, no environment and no forwarding: the command alone.
+                channel.exec(true, command.as_bytes()).await.map_err(|_| {
+                    BrokerError::new(ErrorCode::UpstreamReset, "the SSH server closed")
+                })?;
+                "the SSH server refused to run the command for this user"
+            }
+        };
         loop {
             match channel.wait().await {
                 Some(ChannelMsg::Success) => break,
                 Some(ChannelMsg::Failure) => {
-                    return Err(BrokerError::new(
-                        ErrorCode::PolicyDenied,
-                        "the SSH server does not offer SFTP to this user",
-                    ));
+                    return Err(BrokerError::new(ErrorCode::PolicyDenied, refused));
                 }
                 // Window changes and the like, before the reply.
                 Some(ChannelMsg::WindowAdjusted { .. }) => {}
@@ -331,7 +609,12 @@ impl SshSession {
                 }
             }
         }
-        Ok((handle, channel, permit))
+        Ok(Opened {
+            handle,
+            channel,
+            permit,
+            keepalive_lost,
+        })
     }
 
     fn config(&self) -> client::Config {
@@ -346,6 +629,11 @@ impl SshSession {
             },
             // The relay has its own limits; russh's would end a quiet SFTP session.
             inactivity_timeout: None,
+            // A command is held to the server answering instead, since it may run for a
+            // long time with nothing to say.
+            keepalive_interval: matches!(self.channel, SshChannel::Exec(_))
+                .then_some(KEEPALIVE_INTERVAL),
+            keepalive_max: KEEPALIVE_MAX,
             nodelay: true,
             ..client::Config::default()
         }
@@ -487,10 +775,27 @@ impl SshFailure {
 /// server might open toward seal.
 pub(crate) struct Pinned {
     host_keys: Vec<Vec<u8>>,
+    /// Set if the session ended because the server stopped answering keepalives.
+    keepalive_lost: Arc<AtomicBool>,
 }
 
 impl client::Handler for Pinned {
     type Error = SshFailure;
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(error) => {
+                if matches!(error, SshFailure::Transport(russh::Error::KeepaliveTimeout)) {
+                    self.keepalive_lost.store(true, Ordering::Release);
+                }
+                Err(error)
+            }
+        }
+    }
 
     async fn check_server_key(
         &mut self,
