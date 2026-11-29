@@ -15,8 +15,8 @@ use seal_keys::Keyring;
 use crate::AdmitRequest;
 use crate::{
     ConnectRequest, ErrorCode, Info, Mode, PgStream, PresignRequest, PublicKeyInfo, SealClient,
-    SealError, SendRequest, SendResponse, SshChannel, SshConnectRequest, SshStream, VerifyRequest,
-    WrappedKey,
+    SealError, SendRequest, SendResponse, SshChannel, SshConnectRequest, SshExec, SshExecRequest,
+    SshExit, SshExitFuture, SshStream, StopGuard, VerifyRequest, WrappedKey,
 };
 
 /// seal in this process.
@@ -259,6 +259,59 @@ impl SealClient for InProcessClient {
             Ok(error) => from_broker(&error),
             Err(_) => SealError::new(ErrorCode::Internal, "the session ended before it opened"),
         })
+    }
+
+    async fn ssh_exec(&self, request: SshExecRequest) -> Result<SshExec, SealError> {
+        let mut session = self
+            .broker
+            .open_ssh_session(seal_broker::SshConnectRequest {
+                caller: "in-process".to_owned(),
+                keyset: request.keyset,
+                item: request.item,
+                sealed: presented(request.sealed),
+                plain: request.plain,
+                host: request.host,
+                port: request.port,
+                channel: seal_broker::ssh::session::SshChannel::Exec(request.command),
+            })
+            .await
+            .map_err(|error| from_broker(&error))?;
+        let opened = session.opened();
+        let (application, seal_end) = tokio::io::duplex(crate::SESSION_BUFFER);
+        let (stderr, seal_stderr) = tokio::io::duplex(crate::SESSION_BUFFER);
+        // Dropped with the last part of the SshExec: the command is then stopped.
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (exited, exit) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let ended = session
+                .run_exec(seal_end, seal_stderr, async move {
+                    let _ = stopped.await;
+                })
+                .await
+                .map(|exit| match exit {
+                    seal_broker::ssh::session::SshExit::Status(status) => SshExit::Status(status),
+                    seal_broker::ssh::session::SshExit::Signal(signal) => SshExit::Signal(signal),
+                })
+                .map_err(|error| from_broker(&error));
+            let _ = exited.send(ended);
+        });
+        let guard = StopGuard::new(move || drop(stop));
+        let mut exit = SshExitFuture::new(exit, std::sync::Arc::clone(&guard));
+        // As over gRPC, the command is handed on only once the server has taken it.
+        if opened.await.is_ok() {
+            return Ok(SshExec {
+                stdout: SshStream::guarded(application, std::sync::Arc::clone(&guard)),
+                stderr: SshStream::guarded(stderr, guard),
+                exit,
+            });
+        }
+        match (&mut exit).await {
+            Err(error) => Err(error),
+            Ok(_) => Err(SealError::new(
+                ErrorCode::Internal,
+                "the command ended before it started",
+            )),
+        }
     }
 
     async fn info(&self) -> Result<Info, SealError> {

@@ -1,6 +1,16 @@
 //! An SSH server for tests, made with russh: it checks a login by key or password,
 //! grants the `sftp` subsystem, and echoes what the channel carries in place of SFTP.
-//! It also runs a few made-up commands, which [`Connection::exec_request`] lists.
+//! It also runs a few made-up commands:
+//!
+//! - `echo TEXT`: TEXT and a newline, then exit 0;
+//! - `fail N`: `oops` and a newline on error output, then exit N;
+//! - `big N`: N bytes of `x`, then exit 0;
+//! - `cat`: its input echoed, then exit 0 at the input's end;
+//! - `kill`: ended by `KILL`;
+//! - `sleep`: nothing, until a signal ends it;
+//! - `refuse`: the request refused.
+//!
+//! Anything else exits 127.
 //! It records what it saw, and can be set up to refuse, offer other algorithms, or try
 //! to open channels toward its client.
 
@@ -303,17 +313,7 @@ impl server::Handler for Connection {
         }
     }
 
-    /// The commands it knows:
-    ///
-    /// - `echo TEXT`: TEXT and a newline, then exit 0;
-    /// - `fail N`: `oops` and a newline on error output, then exit N;
-    /// - `big N`: N bytes of `x`, then exit 0;
-    /// - `cat`: its input echoed, then exit 0 at the input's end;
-    /// - `kill`: ended by `KILL`;
-    /// - `sleep`: nothing, until a signal ends it;
-    /// - `refuse`: the request refused.
-    ///
-    /// Anything else exits 127.
+    /// Runs one of the made-up commands the module lists.
     async fn exec_request(
         &mut self,
         channel: ChannelId,

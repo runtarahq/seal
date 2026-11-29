@@ -304,11 +304,24 @@ macro_rules! session_stream {
         $(#[$doc])*
         pub struct $name {
             inner: tokio::io::DuplexStream,
+            /// Held for a command: see [`SshExec`].
+            _guard: Option<std::sync::Arc<StopGuard>>,
         }
 
         impl $name {
             pub(crate) fn new(inner: tokio::io::DuplexStream) -> Self {
-                Self { inner }
+                Self { inner, _guard: None }
+            }
+
+            #[allow(dead_code)]
+            pub(crate) fn guarded(
+                inner: tokio::io::DuplexStream,
+                guard: std::sync::Arc<StopGuard>,
+            ) -> Self {
+                Self {
+                    inner,
+                    _guard: Some(guard),
+                }
             }
         }
 
@@ -386,6 +399,114 @@ pub struct SshConnectRequest {
     pub port: u16,
     /// The channel to open.
     pub channel: SshChannel,
+}
+
+/// A command to run over SSH through seal. It holds no credentials.
+pub struct SshExecRequest {
+    /// The keyset the values are sealed to.
+    pub keyset: KeysetId,
+    /// The record the values belong to.
+    pub item: ItemId,
+    /// The sealed values, by field name: a private key or a password.
+    pub sealed: BTreeMap<FieldName, SealedValue>,
+    /// Plain parts of a credential, by field name: the user, where the policy takes it
+    /// from a field.
+    pub plain: BTreeMap<FieldName, String>,
+    /// The server's host, as the policy names it.
+    pub host: String,
+    /// The server's port.
+    pub port: u16,
+    /// The command, as the server's shell for the user runs it: quoting its arguments
+    /// is the application's to do. At most 4096 bytes. It is written into seal's audit
+    /// record, so pass secrets of the application's own on its input, not in it.
+    pub command: String,
+}
+
+/// How a command ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SshExit {
+    /// It exited with this status.
+    Status(u32),
+    /// A signal ended it, named as SSH names signals, such as `KILL`.
+    Signal(String),
+}
+
+/// A command running through seal.
+///
+/// Read `stdout` and `stderr` at the same time, or drop the one not wanted: as with any
+/// pipe, a command waits when the output nobody reads fills up. Shutting down `stdout`'s
+/// write side ends the command's input. Dropping `stdout`, `stderr` and `exit` all
+/// before the command ends stops it: seal sends it `TERM`.
+#[derive(Debug)]
+pub struct SshExec {
+    /// The command's input and output.
+    pub stdout: SshStream,
+    /// The command's error output. Writing to it does nothing.
+    pub stderr: SshStream,
+    /// How it ended, once it has.
+    pub exit: SshExitFuture,
+}
+
+/// How a command ended, once it has: its exit status or signal, or why seal could not
+/// say, such as the session reaching `ssh_max_session` or the server going away.
+pub struct SshExitFuture {
+    receiver: tokio::sync::oneshot::Receiver<Result<SshExit, SealError>>,
+    _guard: std::sync::Arc<StopGuard>,
+}
+
+impl SshExitFuture {
+    pub(crate) fn new(
+        receiver: tokio::sync::oneshot::Receiver<Result<SshExit, SealError>>,
+        guard: std::sync::Arc<StopGuard>,
+    ) -> Self {
+        Self {
+            receiver,
+            _guard: guard,
+        }
+    }
+}
+
+impl std::fmt::Debug for SshExitFuture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshExitFuture").finish_non_exhaustive()
+    }
+}
+
+impl std::future::Future for SshExitFuture {
+    type Output = Result<SshExit, SealError>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.get_mut().receiver)
+            .poll(cx)
+            .map(|received| {
+                received.unwrap_or_else(|_| {
+                    Err(SealError::new(
+                        ErrorCode::Transport,
+                        "the session ended without saying how the command ended",
+                    ))
+                })
+            })
+    }
+}
+
+/// Stops a command when the last part of its [`SshExec`] is dropped.
+pub(crate) struct StopGuard(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl StopGuard {
+    pub(crate) fn new(stop: impl FnOnce() + Send + Sync + 'static) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self(Some(Box::new(stop))))
+    }
+}
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        if let Some(stop) = self.0.take() {
+            stop();
+        }
+    }
 }
 
 session_stream! {
@@ -513,6 +634,14 @@ pub trait SealClient: Send + Sync {
     /// refusal is an error with its code, such as [`ErrorCode::SshHostKey`] or
     /// [`ErrorCode::SshAuthFailed`]. The stream then carries the channel's bytes.
     async fn connect_ssh(&self, request: SshConnectRequest) -> Result<SshStream, SealError>;
+
+    /// Runs one command over SSH. seal checks the host key and logs in as for
+    /// [`connect_ssh`](Self::connect_ssh), and this returns once the server has taken
+    /// the command, so a refusal is an error with its code. What the command may do is
+    /// for the server's configuration of the user, not for seal. A command that exits
+    /// with a status other than 0 is not an error: its status is in
+    /// [`SshExec::exit`].
+    async fn ssh_exec(&self, request: SshExecRequest) -> Result<SshExec, SealError>;
 
     /// What seal says about itself.
     async fn info(&self) -> Result<Info, SealError>;

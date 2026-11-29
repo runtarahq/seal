@@ -18,9 +18,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use seal_format::{Envelope, FieldName, KeysetId};
 use seal_proto::v1::seal_client::SealClient as Generated;
 use seal_proto::v1::{
-    ConnectHead, ConnectIn, ConnectOut, ConnectSshHead, ConnectSshIn, Empty, Header, KeysetRequest,
-    SendHead, SendIn, SendOut, VerifyHead, VerifyIn, connect_in, connect_out, connect_ssh_in,
-    send_in, send_out, verify_in,
+    ConnectHead, ConnectIn, ConnectSshHead, ConnectSshIn, ConnectSshOut, Empty, Header,
+    KeysetRequest, SendHead, SendIn, SendOut, VerifyHead, VerifyIn, connect_in, connect_out,
+    connect_ssh_in, connect_ssh_out, send_in, send_out, ssh_exit, verify_in,
 };
 use seal_proto::{ERROR_CODE_METADATA, MAX_BODY_CHUNK};
 use tokio::net::{TcpStream, UnixStream};
@@ -30,8 +30,8 @@ use tower::ServiceExt;
 use crate::AdmitRequest;
 use crate::{
     Body, ConnectRequest, ErrorCode, Info, Mode, PgStream, PresignRequest, PublicKeyInfo,
-    SealClient, SealError, SendRequest, SendResponse, SshChannel, SshConnectRequest, SshStream,
-    VerifyRequest, WrappedKey,
+    SealClient, SealError, SendRequest, SendResponse, SshChannel, SshConnectRequest, SshExec,
+    SshExecRequest, SshExit, SshExitFuture, SshStream, StopGuard, VerifyRequest, WrappedKey,
 };
 
 /// How to reach seal over mutual TLS.
@@ -214,6 +214,38 @@ impl GrpcClient {
             *self.channels[index].lock().await = None;
         }
         Err(transport("no seal endpoint could be reached"))
+    }
+
+    /// Sends an SSH session's head, and returns where the application's bytes go and
+    /// seal's reply. seal answers once the channel is open; a host key that does not
+    /// match, a login the server refuses, or anything else before then is a status.
+    async fn open_ssh(
+        &self,
+        head: ConnectSshHead,
+    ) -> Result<
+        (
+            tokio::sync::mpsc::Sender<Vec<u8>>,
+            tonic::Streaming<ConnectSshOut>,
+        ),
+        SealError,
+    > {
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let head = ConnectSshIn {
+            f: Some(connect_ssh_in::F::Head(head)),
+        };
+        let data = |data| ConnectSshIn {
+            f: Some(connect_ssh_in::F::Data(data)),
+        };
+        let outbound = session_outbound(head, receiver, data);
+        let (index, mut client) = self.ready().await?;
+        match client.connect_ssh(outbound).await {
+            Ok(response) => Ok((sender, response.into_inner())),
+            Err(status) => {
+                let error = status_error(&status);
+                self.forget(index, &error).await;
+                Err(error)
+            }
+        }
     }
 
     /// After a transport failure, forgets the connection, so the next call reconnects
@@ -605,7 +637,14 @@ impl SealClient for GrpcClient {
         };
         // A trailer's failure was already told to the application as a Postgres error;
         // the stream just ends.
-        Ok(PgStream::new(bridge(sender, inbound)))
+        Ok(PgStream::new(bridge(
+            sender,
+            inbound,
+            |message| match message.f {
+                Some(connect_out::F::Data(data)) => Some(data),
+                _ => None,
+            },
+        )))
     }
 
     async fn connect_ssh(&self, request: SshConnectRequest) -> Result<SshStream, SealError> {
@@ -631,30 +670,105 @@ impl SealClient for GrpcClient {
             host,
             port: u32::from(port),
             channel: channel as i32,
+            command: String::new(),
         };
-        let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
-        let head = ConnectSshIn {
-            f: Some(connect_ssh_in::F::Head(head)),
-        };
-        let data = |data| ConnectSshIn {
-            f: Some(connect_ssh_in::F::Data(data)),
-        };
-        let outbound = session_outbound(head, receiver, data);
-
-        // seal answers once the channel is open; a host key that does not match, a
-        // login the server refuses, or anything else before then is a status.
-        let (index, mut client) = self.ready().await?;
-        let inbound = match client.connect_ssh(outbound).await {
-            Ok(response) => response.into_inner(),
-            Err(status) => {
-                let error = status_error(&status);
-                self.forget(index, &error).await;
-                return Err(error);
-            }
-        };
+        let (sender, inbound) = self.open_ssh(head).await?;
         // A failure once the channel is open, such as the idle timeout, ends the stream;
         // it is in seal's audit record.
-        Ok(SshStream::new(bridge(sender, inbound)))
+        Ok(SshStream::new(bridge(
+            sender,
+            inbound,
+            |message| match message.f {
+                Some(connect_ssh_out::F::Data(data)) => Some(data),
+                _ => None,
+            },
+        )))
+    }
+
+    async fn ssh_exec(&self, request: SshExecRequest) -> Result<SshExec, SealError> {
+        use tokio::io::AsyncWriteExt;
+        let SshExecRequest {
+            keyset,
+            item,
+            sealed,
+            plain,
+            host,
+            port,
+            command,
+        } = request;
+        let values = WireValues::new(&sealed, plain)?;
+        let head = ConnectSshHead {
+            keyset: keyset.to_string(),
+            item: item.to_string(),
+            items: values.items,
+            sealed: values.sealed,
+            plain: values.plain,
+            host,
+            port: u32::from(port),
+            channel: seal_proto::v1::SshChannel::Exec as i32,
+            command,
+        };
+        let (sender, mut inbound) = self.open_ssh(head).await?;
+        let (application, bridge_end) = tokio::io::duplex(crate::SESSION_BUFFER);
+        let (from_application, mut to_application) = tokio::io::split(bridge_end);
+        let (stderr, mut to_stderr) = tokio::io::duplex(crate::SESSION_BUFFER);
+        let (exited, exit) = tokio::sync::oneshot::channel();
+        let input = tokio::spawn(send_input(from_application, sender));
+        let output = tokio::spawn(async move {
+            let mut ended = Err(transport(
+                "the session ended without saying how the command ended",
+            ));
+            // Output the application no longer takes is dropped, and the command goes on.
+            let (mut taking_out, mut taking_err) = (true, true);
+            loop {
+                match inbound.message().await {
+                    Ok(Some(ConnectSshOut { f: Some(part) })) => match part {
+                        connect_ssh_out::F::Data(data) => {
+                            if taking_out {
+                                taking_out = to_application.write_all(&data).await.is_ok();
+                            }
+                        }
+                        connect_ssh_out::F::Stderr(data) => {
+                            if taking_err {
+                                taking_err = to_stderr.write_all(&data).await.is_ok();
+                            }
+                        }
+                        connect_ssh_out::F::Exit(exit) => {
+                            ended = match exit.f {
+                                Some(ssh_exit::F::Status(status)) => Ok(SshExit::Status(status)),
+                                Some(ssh_exit::F::Signal(signal)) => Ok(SshExit::Signal(signal)),
+                                None => ended,
+                            };
+                            break;
+                        }
+                        connect_ssh_out::F::Trailer(trailer) => {
+                            ended = Err(trailer_error(&trailer));
+                            break;
+                        }
+                    },
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(status) => {
+                        ended = Err(status_error(&status));
+                        break;
+                    }
+                }
+            }
+            let _ = to_application.shutdown().await;
+            let _ = to_stderr.shutdown().await;
+            let _ = exited.send(ended);
+        });
+        // Dropping the reply's stream resets the call, which seal takes as the
+        // application going away, and stops the command.
+        let guard = StopGuard::new(move || {
+            output.abort();
+            input.abort();
+        });
+        Ok(SshExec {
+            stdout: SshStream::guarded(application, std::sync::Arc::clone(&guard)),
+            stderr: SshStream::guarded(stderr, std::sync::Arc::clone(&guard)),
+            exit: SshExitFuture::new(exit, guard),
+        })
     }
 
     async fn info(&self) -> Result<Info, SealError> {
@@ -786,33 +900,42 @@ fn session_outbound<In: Send + 'static>(
     stream::once(async move { head }).chain(data)
 }
 
-/// The application's end of a session: what it writes goes to `sender`, and the data
-/// seal sends comes back to it until the stream ends.
-fn bridge(
+/// What the application writes, sent to seal until it ends its side, which ends the
+/// call's request stream.
+async fn send_input(
+    mut from_application: tokio::io::ReadHalf<tokio::io::DuplexStream>,
     sender: tokio::sync::mpsc::Sender<Vec<u8>>,
-    mut inbound: tonic::Streaming<ConnectOut>,
-) -> tokio::io::DuplexStream {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (application, bridge) = tokio::io::duplex(crate::SESSION_BUFFER);
-    let (mut from_application, mut to_application) = tokio::io::split(bridge);
-    tokio::spawn(async move {
-        let mut buffer = vec![0; crate::SESSION_BUFFER];
-        loop {
-            match from_application.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    if sender.send(buffer[..read].to_vec()).await.is_err() {
-                        break;
-                    }
+) {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = vec![0; crate::SESSION_BUFFER];
+    loop {
+        match from_application.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                if sender.send(buffer[..read].to_vec()).await.is_err() {
+                    break;
                 }
             }
         }
-    });
+    }
+}
+
+/// The application's end of a session: what it writes goes to `sender`, and the data
+/// seal sends comes back to it until the stream ends or a message that is not data.
+fn bridge<Out: Send + 'static>(
+    sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+    mut inbound: tonic::Streaming<Out>,
+    data: fn(Out) -> Option<Vec<u8>>,
+) -> tokio::io::DuplexStream {
+    use tokio::io::AsyncWriteExt;
+    let (application, bridge) = tokio::io::duplex(crate::SESSION_BUFFER);
+    let (from_application, mut to_application) = tokio::io::split(bridge);
+    tokio::spawn(send_input(from_application, sender));
     tokio::spawn(async move {
-        while let Ok(Some(ConnectOut {
-            f: Some(connect_out::F::Data(data)),
-        })) = inbound.message().await
-        {
+        while let Ok(Some(message)) = inbound.message().await {
+            let Some(data) = data(message) else {
+                break;
+            };
             if to_application.write_all(&data).await.is_err() {
                 break;
             }

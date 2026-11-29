@@ -13,7 +13,7 @@ use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
 use seal_broker::audit::{AuditRecord, AuditSink, Outcome};
 use seal_broker::client::RequestBody;
-use seal_broker::ssh::session::SshChannel;
+use seal_broker::ssh::session::{SshChannel, SshExit, SshSession};
 use seal_broker::{
     AdmitOutput, Broker, BrokerError, ConnectRequest, ErrorCode, Presented, SendRequest,
     SshConnectRequest, VerifyRequest,
@@ -23,9 +23,10 @@ use seal_keys::{KeyError, Keyring};
 use seal_proto::v1::seal_server::Seal;
 use seal_proto::v1::{AdmitReply, AdmitRequest, PresignReply, PresignRequest};
 use seal_proto::v1::{
-    ConnectIn, ConnectOut, ConnectSshIn, Empty, Header, InfoReply, KeysetRequest, PublicKey,
-    PublicKeysReply, ResponseHead, SendHead, SendIn, SendOut, Trailer, VerifyIn, VerifyReply,
-    WrappedKeyReply, connect_in, connect_out, connect_ssh_in, send_in, send_out, verify_in,
+    ConnectIn, ConnectOut, ConnectSshIn, ConnectSshOut, Empty, Header, InfoReply, KeysetRequest,
+    PublicKey, PublicKeysReply, ResponseHead, SendHead, SendIn, SendOut, Trailer, VerifyIn,
+    VerifyReply, WrappedKeyReply, connect_in, connect_out, connect_ssh_in, connect_ssh_out,
+    send_in, send_out, ssh_exit, verify_in,
 };
 use seal_proto::{ERROR_CODE_METADATA, MAX_BODY_CHUNK};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -541,6 +542,7 @@ fn presented(
 
 type SendStream = Pin<Box<dyn Stream<Item = Result<SendOut, Status>> + Send>>;
 type ConnectStream = Pin<Box<dyn Stream<Item = Result<ConnectOut, Status>> + Send>>;
+type ConnectSshStream = Pin<Box<dyn Stream<Item = Result<ConnectSshOut, Status>> + Send>>;
 
 /// A response as the stream's messages: the head, the body in pieces, and a trailer if
 /// the body fails.
@@ -727,11 +729,145 @@ where
     }))
 }
 
+/// Runs an SSH session with the caller's messages as its input and its output as
+/// messages: for a command, its error output too, and how it exited last. A failure
+/// after the channel opened ends the stream with a trailer, and is also sent on
+/// `failed`, for a caller still waiting for the channel to open.
+///
+/// A caller that ends its stream has ended the session's input, as end of file. One
+/// that goes away, whose stream fails or who stops taking the reply, stops a command,
+/// which is then sent `TERM`.
+fn ssh_stream(
+    session: SshSession,
+    command: bool,
+    mut inbound: Streaming<ConnectSshIn>,
+    permit: OwnedSemaphorePermit,
+    failed: tokio::sync::oneshot::Sender<BrokerError>,
+) -> ConnectSshStream {
+    use tokio::io::AsyncWriteExt;
+    const CHUNK: usize = 64 * 1024;
+    let (seal_end, bridge) = tokio::io::duplex(CHUNK);
+    let (from_session, mut to_session) = tokio::io::split(bridge);
+    let (seal_stderr, from_stderr) = tokio::io::duplex(CHUNK);
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<ConnectSshOut, Status>>(4);
+    let gone = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn(async move {
+        let _permit = permit;
+        let caller_gone = Arc::clone(&gone);
+        let pump_in = tokio::spawn(async move {
+            loop {
+                match inbound.message().await {
+                    Ok(Some(ConnectSshIn {
+                        f: Some(connect_ssh_in::F::Data(data)),
+                    })) => {
+                        if to_session.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                    // A head after the first is ignored.
+                    Ok(Some(_)) => {}
+                    // The caller ended its side: the end of the session's input.
+                    Ok(None) => break,
+                    Err(_) => {
+                        caller_gone.notify_one();
+                        break;
+                    }
+                }
+            }
+            let _ = to_session.shutdown().await;
+        });
+        let stopped = {
+            let sender = sender.clone();
+            async move {
+                tokio::select! {
+                    () = gone.notified() => {}
+                    () = sender.closed() => {}
+                }
+            }
+        };
+        let run = async move {
+            if command {
+                session
+                    .run_exec(seal_end, seal_stderr, stopped)
+                    .await
+                    .map(Some)
+            } else {
+                drop(seal_stderr);
+                session.run(seal_end).await.map(|()| None)
+            }
+        };
+        let data = |bytes| ConnectSshOut {
+            f: Some(connect_ssh_out::F::Data(bytes)),
+        };
+        let stderr = |bytes| ConnectSshOut {
+            f: Some(connect_ssh_out::F::Stderr(bytes)),
+        };
+        let (result, (), ()) = tokio::join!(
+            run,
+            pump_out(from_session, sender.clone(), data),
+            pump_out(from_stderr, sender.clone(), stderr)
+        );
+        pump_in.abort();
+        let last = match result {
+            Ok(None) => return,
+            Ok(Some(exit)) => ConnectSshOut {
+                f: Some(connect_ssh_out::F::Exit(seal_proto::v1::SshExit {
+                    f: Some(match exit {
+                        SshExit::Status(status) => ssh_exit::F::Status(status),
+                        SshExit::Signal(signal) => ssh_exit::F::Signal(signal),
+                    }),
+                })),
+            },
+            Err(error) => {
+                let trailer = Trailer {
+                    code: seal_proto::v1::ErrorCode::from_str_name(error.code().as_str())
+                        .map_or(0, |code| code as i32),
+                    detail: error.detail().to_owned(),
+                };
+                let _ = failed.send(error);
+                ConnectSshOut {
+                    f: Some(connect_ssh_out::F::Trailer(trailer)),
+                }
+            }
+        };
+        let _ = sender.send(Ok(last)).await;
+    });
+    Box::pin(stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    }))
+}
+
+/// Sends what a session writes as messages, until it ends or the caller goes.
+async fn pump_out<R, Out>(
+    mut reader: R,
+    sender: tokio::sync::mpsc::Sender<Result<Out, Status>>,
+    wrap: impl Fn(Vec<u8>) -> Out,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                if sender
+                    .send(Ok(wrap(buffer[..read].to_vec())))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl Seal for Service {
     type SendStream = SendStream;
     type ConnectStream = ConnectStream;
-    type ConnectSshStream = ConnectStream;
+    type ConnectSshStream = ConnectSshStream;
 
     async fn send(
         &self,
@@ -887,7 +1023,7 @@ impl Seal for Service {
     async fn connect_ssh(
         &self,
         request: Request<Streaming<ConnectSshIn>>,
-    ) -> Result<Response<ConnectStream>, Status> {
+    ) -> Result<Response<ConnectSshStream>, Status> {
         let caller = self.caller(&request)?;
         let permit = Arc::clone(&self.streams)
             .try_acquire_owned()
@@ -903,9 +1039,14 @@ impl Seal for Service {
             _ => return Err(bad("the first message must be the head")),
         };
         let channel = match seal_proto::v1::SshChannel::try_from(head.channel) {
-            Ok(seal_proto::v1::SshChannel::Sftp) => SshChannel::Sftp,
+            Ok(seal_proto::v1::SshChannel::Sftp) if head.command.is_empty() => SshChannel::Sftp,
+            Ok(seal_proto::v1::SshChannel::Sftp) => {
+                return Err(bad("an SFTP session takes no command"));
+            }
+            Ok(seal_proto::v1::SshChannel::Exec) => SshChannel::Exec(head.command),
             _ => return Err(bad("the channel is not one seal opens")),
         };
+        let command = matches!(channel, SshChannel::Exec(_));
         let keyset = KeysetId::new(head.keyset).map_err(|_| bad("the keyset is not valid"))?;
         // An SSH session is a connection, as a Postgres session is.
         self.allowed(Operation::Connect, &caller, &keyset)?;
@@ -958,21 +1099,7 @@ impl Seal for Service {
         // bounds the wait.
         let opened = session.opened();
         let (failed, early) = tokio::sync::oneshot::channel::<BrokerError>();
-        let stream = session_stream(
-            move |bridge| async move {
-                let result = session.run(bridge).await;
-                if let Err(error) = &result {
-                    let _ = failed.send(error.clone());
-                }
-                result
-            },
-            inbound,
-            |message: ConnectSshIn| match message.f {
-                Some(connect_ssh_in::F::Data(data)) => Some(data),
-                _ => None,
-            },
-            permit,
-        );
+        let stream = ssh_stream(session, command, inbound, permit, failed);
         if opened.await.is_ok() {
             return Ok(Response::new(stream));
         }
