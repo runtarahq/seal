@@ -1,6 +1,7 @@
 //! SSH sessions in the broker, against an SSH server in the test: what is checked before
 //! any connection, the host key, the login with a key or a password, the SFTP channel,
-//! and the relay. The server echoes what the channel carries in place of SFTP.
+//! and the relay. The server, `seal_testkit::mock_ssh`, echoes what the channel carries
+//! in place of SFTP.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -8,16 +9,15 @@ mod support;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::keys::{PrivateKey, PublicKey};
-use russh::server::{self, Auth, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
-use russh::{Channel, ChannelId, Preferred, cipher, kex};
+use russh::{Preferred, cipher, kex};
 use seal_broker::audit::Outcome;
 use seal_broker::ssh::session::SshChannel;
 use seal_broker::{BrokerError, ErrorCode, SshConnectRequest};
 use seal_format::{Envelope, Policy};
+use seal_testkit::mock_ssh::{MockSsh, Setup};
 use serde_json::{Value, json};
 use support::{HOST, Harness, Options, field, item, keyset, rule_policy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -49,215 +49,19 @@ fn public(file: &str) -> PublicKey {
     PublicKey::from_openssh(file.trim()).unwrap()
 }
 
-/// What the server saw.
-#[derive(Default)]
-struct Seen {
-    /// Every login attempt, by method, before or after a signature.
-    attempts: Vec<&'static str>,
-    users: Vec<String>,
-    subsystems: Vec<String>,
-    /// Whether each channel the server tried to open toward seal was opened.
-    opened_toward_seal: Vec<bool>,
-}
-
-struct Setup {
-    host_key: PrivateKey,
-    authorized: Vec<PublicKey>,
-    offer_sftp: bool,
-    open_toward_seal: bool,
-    preferred: Preferred,
-}
-
-impl Setup {
-    fn new() -> Self {
-        Self {
-            host_key: PrivateKey::from_openssh(fixture!("host_ed25519")).unwrap(),
-            authorized: vec![
-                public(fixture!("user_ed25519.pub")),
-                public(fixture!("user_p256.pub")),
-                public(fixture!("user_rsa.pub")),
-            ],
-            offer_sftp: true,
-            open_toward_seal: false,
-            preferred: Preferred::default(),
-        }
-    }
-}
-
-struct MockSsh {
-    port: u16,
-    seen: Arc<Mutex<Seen>>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for MockSsh {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl MockSsh {
-    async fn start(setup: Setup) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen = Arc::new(Mutex::new(Seen::default()));
-        let config = Arc::new(server::Config {
-            keys: vec![setup.host_key.clone()],
-            preferred: setup.preferred.clone(),
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..server::Config::default()
-        });
-        let setup = Arc::new(setup);
-        let task = {
-            let seen = Arc::clone(&seen);
-            tokio::spawn(async move {
-                loop {
-                    let Ok((stream, _)) = listener.accept().await else {
-                        return;
-                    };
-                    let handler = Connection {
-                        setup: Arc::clone(&setup),
-                        seen: Arc::clone(&seen),
-                    };
-                    let config = Arc::clone(&config);
-                    tokio::spawn(async move {
-                        if let Ok(session) = server::run_stream(config, stream, handler).await {
-                            let _ = session.await;
-                        }
-                    });
-                }
-            })
-        };
-        Self { port, seen, task }
-    }
-
-    fn seen<T>(&self, read: impl FnOnce(&Seen) -> T) -> T {
-        read(&self.seen.lock().unwrap())
-    }
-}
-
-struct Connection {
-    setup: Arc<Setup>,
-    seen: Arc<Mutex<Seen>>,
-}
-
-impl Connection {
-    fn attempt(&self, method: &'static str, user: &str) {
-        let mut seen = self.seen.lock().unwrap();
-        seen.attempts.push(method);
-        seen.users.push(user.to_owned());
-    }
-
-    fn authorized(&self, key: &PublicKey) -> bool {
-        self.setup
-            .authorized
-            .iter()
-            .any(|authorized| authorized.key_data() == key.key_data())
-    }
-}
-
-impl server::Handler for Connection {
-    type Error = russh::Error;
-
-    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        self.attempt("password", user);
-        Ok(if user == USER && password == PASSWORD {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
-    }
-
-    async fn auth_publickey_offered(
-        &mut self,
-        user: &str,
-        offer: PublicKeyOffer<'_>,
-    ) -> Result<Auth, Self::Error> {
-        self.attempt("publickey offered", user);
-        Ok(if self.authorized(offer.public_key) {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
-    }
-
-    async fn auth_publickey(
-        &mut self,
-        user: &str,
-        key: VerifiedPublicKey<'_>,
-    ) -> Result<Auth, Self::Error> {
-        // russh has verified the signature by now.
-        self.attempt("publickey", user);
-        Ok(if user == USER && self.authorized(key.public_key) {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
-    }
-
-    async fn channel_open_session(
-        &mut self,
-        _channel: Channel<Msg>,
-        reply: server::ChannelOpenHandle,
-        _session: &mut Session,
-    ) -> Result<(), Self::Error> {
-        reply.accept().await;
-        Ok(())
-    }
-
-    async fn subsystem_request(
-        &mut self,
-        channel: ChannelId,
-        name: &str,
-        session: &mut Session,
-    ) -> Result<(), Self::Error> {
-        self.seen.lock().unwrap().subsystems.push(name.to_owned());
-        if name != "sftp" || !self.setup.offer_sftp {
-            return session.channel_failure(channel);
-        }
-        session.channel_success(channel)?;
-        if self.setup.open_toward_seal {
-            let handle = session.handle();
-            let seen = Arc::clone(&self.seen);
-            tokio::spawn(async move {
-                let opened = [
-                    handle.channel_open_agent().await.is_ok(),
-                    handle.channel_open_session().await.is_ok(),
-                    handle.channel_open_x11("127.0.0.1", 6000).await.is_ok(),
-                    handle
-                        .channel_open_forwarded_tcpip("127.0.0.1", 80, "127.0.0.1", 5000)
-                        .await
-                        .is_ok(),
-                    handle
-                        .channel_open_direct_tcpip("127.0.0.1", 80, "127.0.0.1", 5000)
-                        .await
-                        .is_ok(),
-                ];
-                seen.lock().unwrap().opened_toward_seal.extend(opened);
-            });
-        }
-        Ok(())
-    }
-
-    async fn data(
-        &mut self,
-        channel: ChannelId,
-        data: &[u8],
-        session: &mut Session,
-    ) -> Result<(), Self::Error> {
-        session.data(channel, bytes::Bytes::copy_from_slice(data))
-    }
-
-    /// As `sftp-server` does, the subsystem ends when its input does.
-    async fn channel_eof(
-        &mut self,
-        channel: ChannelId,
-        session: &mut Session,
-    ) -> Result<(), Self::Error> {
-        session.eof(channel)?;
-        session.close(channel)
-    }
+/// The server most tests use: the Ed25519 host key, and the user's Ed25519, P-256 and
+/// RSA keys.
+fn setup() -> Setup {
+    Setup::new(
+        PrivateKey::from_openssh(fixture!("host_ed25519")).unwrap(),
+        USER,
+        PASSWORD,
+        vec![
+            public(fixture!("user_ed25519.pub")),
+            public(fixture!("user_p256.pub")),
+            public(fixture!("user_rsa.pub")),
+        ],
+    )
 }
 
 fn destination(server: &MockSsh, host_key: &str) -> Value {
@@ -333,7 +137,7 @@ async fn failed(harness: &Harness, request: SshConnectRequest) -> BrokerError {
 
 #[tokio::test]
 async fn a_key_logs_in_and_the_sftp_channel_relays() {
-    let server = MockSsh::start(Setup::new()).await;
+    let server = MockSsh::start(setup()).await;
     let harness = harness();
     let key = harness.seal(
         "key",
@@ -372,7 +176,7 @@ async fn a_key_logs_in_and_the_sftp_channel_relays() {
 
 #[tokio::test]
 async fn ecdsa_and_rsa_keys_log_in_in_any_accepted_format() {
-    let server = MockSsh::start(Setup::new()).await;
+    let server = MockSsh::start(setup()).await;
     let harness = harness();
     for secret in [
         fixture!("user_p256"),
@@ -391,7 +195,7 @@ async fn ecdsa_and_rsa_keys_log_in_in_any_accepted_format() {
 
 #[tokio::test]
 async fn a_password_logs_in() {
-    let server = MockSsh::start(Setup::new()).await;
+    let server = MockSsh::start(setup()).await;
     let harness = harness();
     let password = harness.seal("password", PASSWORD.as_bytes(), &password_policy(&server));
     let (mut caller, task) = session(&harness, request(&server, "password", &password)).await;
@@ -403,7 +207,7 @@ async fn a_password_logs_in() {
 
 #[tokio::test]
 async fn an_rsa_host_key_is_checked() {
-    let mut setup = Setup::new();
+    let mut setup = setup();
     setup.host_key = PrivateKey::from_openssh(fixture!("host_rsa")).unwrap();
     let server = MockSsh::start(setup).await;
     let harness = harness();
@@ -421,7 +225,7 @@ async fn an_rsa_host_key_is_checked() {
 
 #[tokio::test]
 async fn a_server_without_a_pinned_host_key_hears_no_login() {
-    let mut setup = Setup::new();
+    let mut setup = setup();
     // The server holds another Ed25519 key than the one pinned.
     setup.host_key = PrivateKey::from_openssh(fixture!("user_ed25519")).unwrap();
     let server = MockSsh::start(setup).await;
@@ -451,7 +255,7 @@ async fn a_server_without_a_pinned_host_key_hears_no_login() {
 async fn a_server_with_only_another_kind_of_host_key_is_refused() {
     // Only the pinned key's algorithm is offered, so a server that holds an RSA key and
     // no pinned Ed25519 one cannot present its RSA key instead.
-    let mut setup = Setup::new();
+    let mut setup = setup();
     setup.host_key = PrivateKey::from_openssh(fixture!("host_rsa")).unwrap();
     let server = MockSsh::start(setup).await;
     let harness = harness();
@@ -467,7 +271,7 @@ async fn a_server_with_only_another_kind_of_host_key_is_refused() {
 
 #[tokio::test]
 async fn chacha20_without_strict_key_exchange_ends_before_the_login() {
-    let mut setup = Setup::new();
+    let mut setup = setup();
     setup.preferred = Preferred {
         kex: Cow::Borrowed(&[kex::CURVE25519]),
         cipher: Cow::Borrowed(&[cipher::CHACHA20_POLY1305]),
@@ -483,7 +287,7 @@ async fn chacha20_without_strict_key_exchange_ends_before_the_login() {
 
 #[tokio::test]
 async fn a_rejected_login_fails_without_the_servers_words() {
-    let mut setup = Setup::new();
+    let mut setup = setup();
     setup.authorized.clear();
     let server = MockSsh::start(setup).await;
     let harness = harness();
@@ -502,7 +306,7 @@ async fn a_rejected_login_fails_without_the_servers_words() {
 
 #[tokio::test]
 async fn a_server_that_offers_no_sftp_is_refused() {
-    let mut setup = Setup::new();
+    let mut setup = setup();
     setup.offer_sftp = false;
     let server = MockSsh::start(setup).await;
     let harness = harness();
@@ -518,7 +322,7 @@ async fn a_server_that_offers_no_sftp_is_refused() {
 
 #[tokio::test]
 async fn channels_the_server_opens_toward_seal_are_refused() {
-    let mut setup = Setup::new();
+    let mut setup = setup();
     setup.open_toward_seal = true;
     let server = MockSsh::start(setup).await;
     let harness = harness();
@@ -589,7 +393,7 @@ fn request_for(name: &str, value: &Envelope) -> SshConnectRequest {
 
 #[tokio::test]
 async fn an_unusable_key_is_refused_before_any_connection() {
-    let server = MockSsh::start(Setup::new()).await;
+    let server = MockSsh::start(setup()).await;
     let harness = harness();
     for secret in [
         fixture!("user_p521"),
@@ -626,7 +430,7 @@ async fn an_unusable_key_is_refused_before_any_connection() {
 
 #[tokio::test]
 async fn a_value_for_another_server_or_port_is_refused_before_any_connection() {
-    let server = MockSsh::start(Setup::new()).await;
+    let server = MockSsh::start(setup()).await;
     let harness = harness();
     let key = harness.seal(
         "key",
@@ -666,7 +470,7 @@ async fn a_value_for_another_server_or_port_is_refused_before_any_connection() {
 
 #[tokio::test]
 async fn the_user_may_be_a_plain_field_the_rule_names() {
-    let server = MockSsh::start(Setup::new()).await;
+    let server = MockSsh::start(setup()).await;
     let harness = harness();
     let policy = rule_policy(&json!({
         "destination": {
@@ -690,7 +494,7 @@ async fn the_user_may_be_a_plain_field_the_rule_names() {
 
 #[tokio::test]
 async fn a_session_never_run_is_recorded_as_cancelled() {
-    let server = MockSsh::start(Setup::new()).await;
+    let server = MockSsh::start(setup()).await;
     let harness = harness();
     let key = harness.seal(
         "key",

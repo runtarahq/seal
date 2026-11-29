@@ -3786,6 +3786,7 @@ dependencies = [
  "percent-encoding",
  "rcgen",
  "ring",
+ "russh",
  "rustls",
  "seal-format",
  "serde_json",

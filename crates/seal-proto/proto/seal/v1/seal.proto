@@ -10,6 +10,10 @@ service Seal {
   rpc Send(stream SendIn) returns (stream SendOut);
   // A Postgres session using sealed values.
   rpc Connect(stream ConnectIn) returns (stream ConnectOut);
+  // An SSH session using a sealed key or password. seal logs in and opens the channel
+  // the head names; the data messages then carry that channel's bytes, such as an SFTP
+  // client's, and the reply ends with a trailer on failure, as for Connect.
+  rpc ConnectSsh(stream ConnectSshIn) returns (stream ConnectOut);
   // Whether a message's authentication code was made with a sealed secret, such as a
   // webhook's signature. The first message is the head, then message chunks, then an
   // end. The code is never computed for the caller.
@@ -117,6 +121,32 @@ message ConnectOut {
     bytes data = 1;
     Trailer trailer = 2;
   }
+}
+
+message ConnectSshIn {
+  oneof f {
+    ConnectSshHead head = 1;
+    bytes data = 2;
+  }
+}
+
+message ConnectSshHead {
+  string keyset = 1;
+  string item = 2;
+  map<string, string> sealed = 3;
+  map<string, string> plain = 4;
+  string host = 5;
+  uint32 port = 6;
+  // Field name to item, for a shared value from another record, as in SendHead.
+  map<string, string> items = 7;
+  SshChannel channel = 8;
+}
+
+// The channel an SSH session opens.
+enum SshChannel {
+  SSH_CHANNEL_UNSPECIFIED = 0;
+  // The `sftp` subsystem.
+  SSH_CHANNEL_SFTP = 1;
 }
 
 message VerifyIn {

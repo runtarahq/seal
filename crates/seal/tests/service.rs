@@ -290,6 +290,18 @@ async fn a_caller_is_limited_to_the_operations_it_lists() {
     };
     let error = instance.client.connect_pg(connect).await.err().unwrap();
     assert_eq!(error.code, ErrorCode::CallerDenied);
+    // An SSH session is a connection too.
+    let ssh = seal_client::SshConnectRequest {
+        keyset: keyset(),
+        item: item(),
+        sealed: std::collections::BTreeMap::from([(field("token"), token.clone().into())]),
+        plain: std::collections::BTreeMap::new(),
+        host: "sftp.example.org".to_owned(),
+        port: 22,
+        channel: seal_client::SshChannel::Sftp,
+    };
+    let error = instance.client.connect_ssh(ssh).await.err().unwrap();
+    assert_eq!(error.code, ErrorCode::CallerDenied);
     let presign = seal_client::PresignRequest {
         keyset: keyset(),
         item: item(),
@@ -347,7 +359,7 @@ async fn a_caller_is_limited_to_the_operations_it_lists() {
             record["op"].as_str().unwrap()
         })
         .collect();
-    assert_eq!(refused, ["send", "connect", "presign", "admit"]);
+    assert_eq!(refused, ["send", "connect", "connect", "presign", "admit"]);
 }
 
 /// An application needs no administrative rights to take in a secret: the public key of

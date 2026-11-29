@@ -18,9 +18,11 @@ GitHub Security Advisories.
   opens the `sftp` subsystem, and relays the caller's bytes to it, with an idle timeout
   and `limits.ssh_max_session` (8 hours by default). seal signs with the key itself,
   with `ring`. A session is audited when it begins and when it ends. New error codes
-  `SSH_HOST_KEY` and `SSH_AUTH_FAILED`. seal's service and `seal-client` do not offer
-  SSH sessions yet, so a value sealed under an SSH policy is refused wherever it is
-  presented to them.
+  `SSH_HOST_KEY` and `SSH_AUTH_FAILED`.
+- `rpc ConnectSsh` in `seal.v1` and `SealClient::connect_ssh`, which returns the SFTP
+  channel as a stream for an SFTP client such as `russh-sftp`'s, once seal has checked
+  the host key and logged in: a refusal is an error with its code, not a stream that
+  closes. It needs the `connect` operation.
 
 ### Changed
 

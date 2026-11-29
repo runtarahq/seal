@@ -13,18 +13,19 @@ use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
 use seal_broker::audit::{AuditRecord, AuditSink, Outcome};
 use seal_broker::client::RequestBody;
+use seal_broker::ssh::session::SshChannel;
 use seal_broker::{
     AdmitOutput, Broker, BrokerError, ConnectRequest, ErrorCode, Presented, SendRequest,
-    VerifyRequest,
+    SshConnectRequest, VerifyRequest,
 };
 use seal_format::{Envelope, FieldName, ItemId, KeysetId, Policy};
 use seal_keys::{KeyError, Keyring};
 use seal_proto::v1::seal_server::Seal;
 use seal_proto::v1::{AdmitReply, AdmitRequest, PresignReply, PresignRequest};
 use seal_proto::v1::{
-    ConnectIn, ConnectOut, Empty, Header, InfoReply, KeysetRequest, PublicKey, PublicKeysReply,
-    ResponseHead, SendHead, SendIn, SendOut, Trailer, VerifyIn, VerifyReply, WrappedKeyReply,
-    connect_in, connect_out, send_in, send_out, verify_in,
+    ConnectIn, ConnectOut, ConnectSshIn, Empty, Header, InfoReply, KeysetRequest, PublicKey,
+    PublicKeysReply, ResponseHead, SendHead, SendIn, SendOut, Trailer, VerifyIn, VerifyReply,
+    WrappedKeyReply, connect_in, connect_out, connect_ssh_in, send_in, send_out, verify_in,
 };
 use seal_proto::{ERROR_CODE_METADATA, MAX_BODY_CHUNK};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -656,11 +657,20 @@ fn response_stream(
 
 /// Runs a session, with the caller's messages as its input and its output as
 /// messages. A failure after the session started ends the stream with a trailer.
-fn session_stream(
-    session: seal_broker::pg::session::PgSession,
-    mut inbound: Streaming<ConnectIn>,
+///
+/// `run` is the session, given its end of the bridge, and `data` takes the bytes out
+/// of one of the caller's messages: a head after the first is ignored.
+fn session_stream<In, Run, Session>(
+    run: Run,
+    mut inbound: Streaming<In>,
+    data: fn(In) -> Option<Vec<u8>>,
     permit: OwnedSemaphorePermit,
-) -> ConnectStream {
+) -> ConnectStream
+where
+    In: Send + 'static,
+    Run: FnOnce(tokio::io::DuplexStream) -> Session + Send + 'static,
+    Session: std::future::Future<Output = Result<(), BrokerError>> + Send,
+{
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const CHUNK: usize = 64 * 1024;
     let (seal_end, bridge) = tokio::io::duplex(CHUNK);
@@ -670,7 +680,7 @@ fn session_stream(
         let _permit = permit;
         let pump_in = tokio::spawn(async move {
             while let Ok(Some(message)) = inbound.message().await {
-                if let Some(connect_in::F::Data(data)) = message.f
+                if let Some(data) = data(message)
                     && to_session.write_all(&data).await.is_err()
                 {
                     break;
@@ -696,7 +706,7 @@ fn session_stream(
                 }
             }
         };
-        let (result, ()) = tokio::join!(session.run(seal_end), pump_out);
+        let (result, ()) = tokio::join!(run(seal_end), pump_out);
         pump_in.abort();
         if let Err(error) = result {
             let trailer = ConnectOut {
@@ -718,6 +728,7 @@ fn session_stream(
 impl Seal for Service {
     type SendStream = SendStream;
     type ConnectStream = ConnectStream;
+    type ConnectSshStream = ConnectStream;
 
     async fn send(
         &self,
@@ -859,7 +870,113 @@ impl Seal for Service {
             .open_session(request)
             .await
             .map_err(|error| broker_status(&error))?;
-        Ok(Response::new(session_stream(session, inbound, permit)))
+        Ok(Response::new(session_stream(
+            move |bridge| session.run(bridge),
+            inbound,
+            |message: ConnectIn| match message.f {
+                Some(connect_in::F::Data(data)) => Some(data),
+                _ => None,
+            },
+            permit,
+        )))
+    }
+
+    async fn connect_ssh(
+        &self,
+        request: Request<Streaming<ConnectSshIn>>,
+    ) -> Result<Response<ConnectStream>, Status> {
+        let caller = self.caller(&request)?;
+        let permit = Arc::clone(&self.streams)
+            .try_acquire_owned()
+            .map_err(|_| refusal(ErrorCode::LimitExceeded, "too many streams"))?;
+        if !self.per_caller.allow(&caller.name) {
+            return Err(refusal(ErrorCode::LimitExceeded, "over the caller's rate"));
+        }
+        let mut inbound = request.into_inner();
+        let head = match self.first(&mut inbound).await? {
+            Some(ConnectSshIn {
+                f: Some(connect_ssh_in::F::Head(head)),
+            }) => head,
+            _ => return Err(bad("the first message must be the head")),
+        };
+        let channel = match seal_proto::v1::SshChannel::try_from(head.channel) {
+            Ok(seal_proto::v1::SshChannel::Sftp) => SshChannel::Sftp,
+            _ => return Err(bad("the channel is not one seal opens")),
+        };
+        let keyset = KeysetId::new(head.keyset).map_err(|_| bad("the keyset is not valid"))?;
+        // An SSH session is a connection, as a Postgres session is.
+        self.allowed(Operation::Connect, &caller, &keyset)?;
+        if !caller.may_use(&keyset) {
+            return Err(self.denied(
+                "connect",
+                &caller,
+                keyset.as_str(),
+                "the caller may not use this keyset",
+            ));
+        }
+        if !self.per_keyset.allow(&keyset) {
+            return Err(refusal(ErrorCode::LimitExceeded, "over the keyset's rate"));
+        }
+        let sealed = presented(head.sealed, head.items)?;
+        if sealed
+            .values()
+            .any(|value| !caller.may_use(value.envelope.keyset()))
+        {
+            return Err(self.denied(
+                "connect",
+                &caller,
+                keyset.as_str(),
+                "the caller may not use a value's keyset",
+            ));
+        }
+        self.charge_value_keysets(
+            &keyset,
+            sealed.values().map(|value| value.envelope.keyset()),
+        )?;
+        let request = SshConnectRequest {
+            caller: caller.name,
+            keyset,
+            item: ItemId::new(head.item).map_err(|_| bad("the item is not valid"))?,
+            sealed,
+            plain: named(head.plain, Ok)?,
+            host: head.host,
+            port: u16::try_from(head.port).map_err(|_| bad("the port is not valid"))?,
+            channel,
+        };
+        // Refusals that need no network come back as a status, before any bytes.
+        let mut session = self
+            .broker
+            .open_ssh_session(request)
+            .await
+            .map_err(|error| broker_status(&error))?;
+        // The reply starts only once the channel is open, so that a host key that does
+        // not match or a login the server refuses is a status with its code: an SFTP
+        // client would see only a stream that closed. The session's connect timeout
+        // bounds the wait.
+        let opened = session.opened();
+        let (failed, early) = tokio::sync::oneshot::channel::<BrokerError>();
+        let stream = session_stream(
+            move |bridge| async move {
+                let result = session.run(bridge).await;
+                if let Err(error) = &result {
+                    let _ = failed.send(error.clone());
+                }
+                result
+            },
+            inbound,
+            |message: ConnectSshIn| match message.f {
+                Some(connect_ssh_in::F::Data(data)) => Some(data),
+                _ => None,
+            },
+            permit,
+        );
+        if opened.await.is_ok() {
+            return Ok(Response::new(stream));
+        }
+        Err(match early.await {
+            Ok(error) => broker_status(&error),
+            Err(_) => refusal(ErrorCode::Internal, "the session ended before it opened"),
+        })
     }
 
     async fn verify(

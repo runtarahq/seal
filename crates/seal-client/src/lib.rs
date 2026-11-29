@@ -298,61 +298,106 @@ pub struct ConnectRequest {
     pub port: u16,
 }
 
-/// A Postgres session through seal, as a byte stream. Use it with `tokio-postgres`'
-/// `Config::connect_raw`, with no TLS and no password: the leg to seal is already
-/// protected, and seal logs in. A login seal refuses comes back as a Postgres error.
-pub struct PgStream {
-    inner: tokio::io::DuplexStream,
+/// A byte stream to a session through seal, wrapping its end of an in-memory pipe.
+macro_rules! session_stream {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        pub struct $name {
+            inner: tokio::io::DuplexStream,
+        }
+
+        impl $name {
+            pub(crate) fn new(inner: tokio::io::DuplexStream) -> Self {
+                Self { inner }
+            }
+        }
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+
+        impl tokio::io::AsyncRead for $name {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+            }
+        }
+
+        impl tokio::io::AsyncWrite for $name {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+            }
+        }
+    };
 }
 
-impl PgStream {
-    pub(crate) fn new(inner: tokio::io::DuplexStream) -> Self {
-        Self { inner }
-    }
+session_stream! {
+    /// A Postgres session through seal, as a byte stream. Use it with `tokio-postgres`'
+    /// `Config::connect_raw`, with no TLS and no password: the leg to seal is already
+    /// protected, and seal logs in. A login seal refuses comes back as a Postgres error.
+    PgStream
 }
 
-impl std::fmt::Debug for PgStream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PgStream").finish_non_exhaustive()
-    }
+/// The channel an SSH session opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SshChannel {
+    /// The `sftp` subsystem: the stream carries SFTP, as to the server's `sftp-server`.
+    Sftp,
 }
 
-impl tokio::io::AsyncRead for PgStream {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
-    }
+/// An SSH session to open through seal. It holds no credentials.
+pub struct SshConnectRequest {
+    /// The keyset the values are sealed to.
+    pub keyset: KeysetId,
+    /// The record the values belong to.
+    pub item: ItemId,
+    /// The sealed values, by field name: a private key or a password.
+    pub sealed: BTreeMap<FieldName, SealedValue>,
+    /// Plain parts of a credential, by field name: the user, where the policy takes it
+    /// from a field.
+    pub plain: BTreeMap<FieldName, String>,
+    /// The server's host, as the policy names it.
+    pub host: String,
+    /// The server's port.
+    pub port: u16,
+    /// The channel to open.
+    pub channel: SshChannel,
 }
 
-impl tokio::io::AsyncWrite for PgStream {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
+session_stream! {
+    /// An SSH channel through seal, as a byte stream: for [`SshChannel::Sftp`], an SFTP
+    /// client speaks over it as over an SSH client's `sftp` subsystem. seal has already
+    /// checked the server's host key and logged in, so there is no SSH here, only the
+    /// channel's bytes. The stream ends when the channel does.
+    SshStream
 }
 
 /// The buffer between an application and a session.
-pub(crate) const PG_BUFFER: usize = 64 * 1024;
+pub(crate) const SESSION_BUFFER: usize = 64 * 1024;
 
 /// Cancels a running query through seal: the cancel request goes to the server over a
 /// new session, so any seal instance can forward it. `request` presents the same values
@@ -461,6 +506,13 @@ pub trait SealClient: Send + Sync {
     /// Opens a Postgres session. seal logs in with the sealed credential; the stream
     /// then carries the session.
     async fn connect_pg(&self, request: ConnectRequest) -> Result<PgStream, SealError>;
+
+    /// Opens an SSH channel. seal connects to the server, goes on only if it proves it
+    /// holds one of the rule's pinned host keys, logs in with the sealed key or
+    /// password, and opens the channel; this returns once all of that is done, so a
+    /// refusal is an error with its code, such as [`ErrorCode::SshHostKey`] or
+    /// [`ErrorCode::SshAuthFailed`]. The stream then carries the channel's bytes.
+    async fn connect_ssh(&self, request: SshConnectRequest) -> Result<SshStream, SealError>;
 
     /// What seal says about itself.
     async fn info(&self) -> Result<Info, SealError>;

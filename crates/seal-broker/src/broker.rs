@@ -646,6 +646,7 @@ impl Broker {
             audit: Arc::clone(&self.audit),
             record: Some(record),
             started: tokio::time::Instant::now(),
+            opened: None,
         })
     }
 

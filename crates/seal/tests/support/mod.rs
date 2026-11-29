@@ -505,6 +505,15 @@ impl SealClient for ScanningClient {
         result
     }
 
+    async fn connect_ssh(
+        &self,
+        request: seal_client::SshConnectRequest,
+    ) -> Result<seal_client::SshStream, SealError> {
+        let result = self.inner.connect_ssh(request).await;
+        self.keep(&result);
+        result
+    }
+
     async fn info(&self) -> Result<seal_client::Info, SealError> {
         let result = self.inner.info().await;
         self.keep(&result);

@@ -112,6 +112,7 @@ pub struct SshSession {
     pub(crate) audit: Arc<dyn AuditSink>,
     pub(crate) record: Option<AuditRecord>,
     pub(crate) started: Instant,
+    pub(crate) opened: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl std::fmt::Debug for SshSession {
@@ -144,6 +145,18 @@ struct Progress {
 }
 
 impl SshSession {
+    /// Resolves once the channel is open and the session is the caller's: the server
+    /// proved its host key, the login was accepted and the channel granted. If the
+    /// session ends before that, the receiver sees its sender dropped, and
+    /// [`run`](Self::run) returns why. A caller that has to report a refusal as such,
+    /// rather than as a stream that closes, waits for one or the other before it hands
+    /// the stream on: SFTP has no way to carry seal's error.
+    pub fn opened(&mut self) -> tokio::sync::oneshot::Receiver<()> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.opened = Some(sender);
+        receiver
+    }
+
     /// Runs the session over the caller's stream until it ends. The caller's bytes are
     /// the channel's: for SFTP, the caller speaks SFTP as to the server's subsystem.
     ///
@@ -211,6 +224,9 @@ impl SshSession {
             self.audit.record(&started).map_err(|_| {
                 BrokerError::new(ErrorCode::Internal, "could not write the audit record")
             })?;
+        }
+        if let Some(opened) = self.opened.take() {
+            let _ = opened.send(());
         }
 
         let relayed = relay(caller, channel.into_stream(), self.relay).await;

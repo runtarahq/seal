@@ -15,7 +15,8 @@ use seal_keys::Keyring;
 use crate::AdmitRequest;
 use crate::{
     ConnectRequest, ErrorCode, Info, Mode, PgStream, PresignRequest, PublicKeyInfo, SealClient,
-    SealError, SendRequest, SendResponse, VerifyRequest, WrappedKey,
+    SealError, SendRequest, SendResponse, SshChannel, SshConnectRequest, SshStream, VerifyRequest,
+    WrappedKey,
 };
 
 /// seal in this process.
@@ -206,30 +207,58 @@ impl SealClient for InProcessClient {
                 caller: "in-process".to_owned(),
                 keyset: request.keyset,
                 item: request.item,
-                sealed: request
-                    .sealed
-                    .into_iter()
-                    .map(|(name, value)| {
-                        let presented = seal_broker::Presented {
-                            envelope: value.envelope,
-                            item: value.item,
-                        };
-                        (name, presented)
-                    })
-                    .collect(),
+                sealed: presented(request.sealed),
                 plain: request.plain,
                 host: request.host,
                 port: request.port,
             })
             .await
             .map_err(|error| from_broker(&error))?;
-        let (application, seal_end) = tokio::io::duplex(crate::PG_BUFFER);
+        let (application, seal_end) = tokio::io::duplex(crate::SESSION_BUFFER);
         tokio::spawn(async move {
             // A failure has been told to the application as a Postgres error, and
             // audited.
             let _ = session.run(seal_end).await;
         });
         Ok(PgStream::new(application))
+    }
+
+    async fn connect_ssh(&self, request: SshConnectRequest) -> Result<SshStream, SealError> {
+        let channel = match request.channel {
+            SshChannel::Sftp => seal_broker::ssh::session::SshChannel::Sftp,
+        };
+        let mut session = self
+            .broker
+            .open_ssh_session(seal_broker::SshConnectRequest {
+                caller: "in-process".to_owned(),
+                keyset: request.keyset,
+                item: request.item,
+                sealed: presented(request.sealed),
+                plain: request.plain,
+                host: request.host,
+                port: request.port,
+                channel,
+            })
+            .await
+            .map_err(|error| from_broker(&error))?;
+        // As over gRPC, the stream is handed on only once the channel is open, so that
+        // a refusal comes back with its code.
+        let opened = session.opened();
+        let (failed, early) = tokio::sync::oneshot::channel::<BrokerError>();
+        let (application, seal_end) = tokio::io::duplex(crate::SESSION_BUFFER);
+        tokio::spawn(async move {
+            // Audited, however it ends.
+            if let Err(error) = session.run(seal_end).await {
+                let _ = failed.send(error);
+            }
+        });
+        if opened.await.is_ok() {
+            return Ok(SshStream::new(application));
+        }
+        Err(match early.await {
+            Ok(error) => from_broker(&error),
+            Err(_) => SealError::new(ErrorCode::Internal, "the session ended before it opened"),
+        })
     }
 
     async fn info(&self) -> Result<Info, SealError> {
@@ -286,4 +315,20 @@ fn convert(key: seal_keys::WrappedKey) -> WrappedKey {
         wrap_id: key.wrap_id,
         wrapped: key.wrapped,
     }
+}
+
+/// The values of a request, as the broker takes them.
+fn presented(
+    sealed: BTreeMap<FieldName, crate::SealedValue>,
+) -> BTreeMap<FieldName, seal_broker::Presented> {
+    sealed
+        .into_iter()
+        .map(|(name, value)| {
+            let presented = seal_broker::Presented {
+                envelope: value.envelope,
+                item: value.item,
+            };
+            (name, presented)
+        })
+        .collect()
 }

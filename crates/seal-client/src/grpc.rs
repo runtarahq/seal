@@ -18,8 +18,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use seal_format::{Envelope, FieldName, KeysetId};
 use seal_proto::v1::seal_client::SealClient as Generated;
 use seal_proto::v1::{
-    ConnectHead, ConnectIn, ConnectOut, Empty, Header, KeysetRequest, SendHead, SendIn, SendOut,
-    VerifyHead, VerifyIn, connect_in, connect_out, send_in, send_out, verify_in,
+    ConnectHead, ConnectIn, ConnectOut, ConnectSshHead, ConnectSshIn, Empty, Header, KeysetRequest,
+    SendHead, SendIn, SendOut, VerifyHead, VerifyIn, connect_in, connect_out, connect_ssh_in,
+    send_in, send_out, verify_in,
 };
 use seal_proto::{ERROR_CODE_METADATA, MAX_BODY_CHUNK};
 use tokio::net::{TcpStream, UnixStream};
@@ -29,7 +30,8 @@ use tower::ServiceExt;
 use crate::AdmitRequest;
 use crate::{
     Body, ConnectRequest, ErrorCode, Info, Mode, PgStream, PresignRequest, PublicKeyInfo,
-    SealClient, SealError, SendRequest, SendResponse, VerifyRequest, WrappedKey,
+    SealClient, SealError, SendRequest, SendResponse, SshChannel, SshConnectRequest, SshStream,
+    VerifyRequest, WrappedKey,
 };
 
 /// How to reach seal over mutual TLS.
@@ -563,7 +565,6 @@ impl SealClient for GrpcClient {
     }
 
     async fn connect_pg(&self, request: ConnectRequest) -> Result<PgStream, SealError> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let ConnectRequest {
             keyset,
             item,
@@ -572,40 +573,29 @@ impl SealClient for GrpcClient {
             host,
             port,
         } = request;
+        let values = WireValues::new(&sealed, plain)?;
         let head = ConnectHead {
             keyset: keyset.to_string(),
             item: item.to_string(),
-            items: sealed
-                .iter()
-                .filter_map(|(name, value)| {
-                    let item = value.item.as_ref()?;
-                    Some((name.to_string(), item.to_string()))
-                })
-                .collect(),
-            sealed: sealed
-                .iter()
-                .map(|(name, value)| {
-                    value
-                        .envelope
-                        .to_json()
-                        .map(|json| (name.to_string(), json))
-                        .map_err(|_| transport("an envelope could not be written"))
-                })
-                .collect::<Result<_, _>>()?,
-            plain: plain
-                .into_iter()
-                .map(|(name, value)| (name.to_string(), value))
-                .collect(),
+            items: values.items,
+            sealed: values.sealed,
+            plain: values.plain,
             host,
             port: u32::from(port),
         };
         let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
-        let outbound = connect_outbound(head, receiver);
+        let head = ConnectIn {
+            f: Some(connect_in::F::Head(head)),
+        };
+        let data = |data| ConnectIn {
+            f: Some(connect_in::F::Data(data)),
+        };
+        let outbound = session_outbound(head, receiver, data);
 
         // seal answers once the values have opened and the policy allows the server;
         // a refusal before then is a status.
         let (index, mut client) = self.ready().await?;
-        let mut inbound = match client.connect(outbound).await {
+        let inbound = match client.connect(outbound).await {
             Ok(response) => response.into_inner(),
             Err(status) => {
                 let error = status_error(&status);
@@ -613,36 +603,58 @@ impl SealClient for GrpcClient {
                 return Err(error);
             }
         };
+        // A trailer's failure was already told to the application as a Postgres error;
+        // the stream just ends.
+        Ok(PgStream::new(bridge(sender, inbound)))
+    }
 
-        let (application, bridge) = tokio::io::duplex(crate::PG_BUFFER);
-        let (mut from_application, mut to_application) = tokio::io::split(bridge);
-        tokio::spawn(async move {
-            let mut buffer = vec![0; crate::PG_BUFFER];
-            loop {
-                match from_application.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        if sender.send(buffer[..read].to_vec()).await.is_err() {
-                            break;
-                        }
-                    }
-                }
+    async fn connect_ssh(&self, request: SshConnectRequest) -> Result<SshStream, SealError> {
+        let SshConnectRequest {
+            keyset,
+            item,
+            sealed,
+            plain,
+            host,
+            port,
+            channel,
+        } = request;
+        let values = WireValues::new(&sealed, plain)?;
+        let channel = match channel {
+            SshChannel::Sftp => seal_proto::v1::SshChannel::Sftp,
+        };
+        let head = ConnectSshHead {
+            keyset: keyset.to_string(),
+            item: item.to_string(),
+            items: values.items,
+            sealed: values.sealed,
+            plain: values.plain,
+            host,
+            port: u32::from(port),
+            channel: channel as i32,
+        };
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let head = ConnectSshIn {
+            f: Some(connect_ssh_in::F::Head(head)),
+        };
+        let data = |data| ConnectSshIn {
+            f: Some(connect_ssh_in::F::Data(data)),
+        };
+        let outbound = session_outbound(head, receiver, data);
+
+        // seal answers once the channel is open; a host key that does not match, a
+        // login the server refuses, or anything else before then is a status.
+        let (index, mut client) = self.ready().await?;
+        let inbound = match client.connect_ssh(outbound).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                let error = status_error(&status);
+                self.forget(index, &error).await;
+                return Err(error);
             }
-        });
-        tokio::spawn(async move {
-            // A trailer's failure was already told to the application as a Postgres
-            // error; the stream just ends.
-            while let Ok(Some(ConnectOut {
-                f: Some(connect_out::F::Data(data)),
-            })) = inbound.message().await
-            {
-                if to_application.write_all(&data).await.is_err() {
-                    break;
-                }
-            }
-            let _ = to_application.shutdown().await;
-        });
-        Ok(PgStream::new(application))
+        };
+        // A failure once the channel is open, such as the idle timeout, ends the stream;
+        // it is in seal's audit record.
+        Ok(SshStream::new(bridge(sender, inbound)))
     }
 
     async fn info(&self) -> Result<Info, SealError> {
@@ -723,24 +735,89 @@ fn trailer_error(trailer: &seal_proto::v1::Trailer) -> SealError {
     SealError::new(code, trailer.detail.clone())
 }
 
-/// The head, then whatever the application writes, as `connect` messages.
-fn connect_outbound(
-    head: ConnectHead,
+/// A request's sealed and plain values, as the heads carry them.
+struct WireValues {
+    items: std::collections::HashMap<String, String>,
+    sealed: std::collections::HashMap<String, String>,
+    plain: std::collections::HashMap<String, String>,
+}
+
+impl WireValues {
+    fn new(
+        sealed: &BTreeMap<FieldName, crate::SealedValue>,
+        plain: BTreeMap<FieldName, String>,
+    ) -> Result<Self, SealError> {
+        Ok(Self {
+            items: sealed
+                .iter()
+                .filter_map(|(name, value)| {
+                    let item = value.item.as_ref()?;
+                    Some((name.to_string(), item.to_string()))
+                })
+                .collect(),
+            sealed: sealed
+                .iter()
+                .map(|(name, value)| {
+                    value
+                        .envelope
+                        .to_json()
+                        .map(|json| (name.to_string(), json))
+                        .map_err(|_| transport("an envelope could not be written"))
+                })
+                .collect::<Result<_, _>>()?,
+            plain: plain
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value))
+                .collect(),
+        })
+    }
+}
+
+/// The head, then whatever the application writes, as a session's messages.
+fn session_outbound<In: Send + 'static>(
+    head: In,
     receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
-) -> impl futures_util::Stream<Item = ConnectIn> + Send + 'static {
-    let head = ConnectIn {
-        f: Some(connect_in::F::Head(head)),
-    };
-    let data = stream::unfold(receiver, next_data);
+    data: fn(Vec<u8>) -> In,
+) -> impl futures_util::Stream<Item = In> + Send + 'static {
+    let data = stream::unfold(receiver, move |mut receiver| async move {
+        let bytes = receiver.recv().await?;
+        Some((data(bytes), receiver))
+    });
     stream::once(async move { head }).chain(data)
 }
 
-async fn next_data(
-    mut receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
-) -> Option<(ConnectIn, tokio::sync::mpsc::Receiver<Vec<u8>>)> {
-    let data = receiver.recv().await?;
-    let message = ConnectIn {
-        f: Some(connect_in::F::Data(data)),
-    };
-    Some((message, receiver))
+/// The application's end of a session: what it writes goes to `sender`, and the data
+/// seal sends comes back to it until the stream ends.
+fn bridge(
+    sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+    mut inbound: tonic::Streaming<ConnectOut>,
+) -> tokio::io::DuplexStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (application, bridge) = tokio::io::duplex(crate::SESSION_BUFFER);
+    let (mut from_application, mut to_application) = tokio::io::split(bridge);
+    tokio::spawn(async move {
+        let mut buffer = vec![0; crate::SESSION_BUFFER];
+        loop {
+            match from_application.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    if sender.send(buffer[..read].to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Ok(Some(ConnectOut {
+            f: Some(connect_out::F::Data(data)),
+        })) = inbound.message().await
+        {
+            if to_application.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+        let _ = to_application.shutdown().await;
+    });
+    application
 }
