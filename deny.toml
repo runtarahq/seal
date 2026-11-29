@@ -4,6 +4,11 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+  # chrono is unmaintained. russh-util depends on it only on wasm32, and seal-broker,
+  # which has russh, is never built for wasm32: no seal binary links it.
+  { id = "RUSTSEC-2026-0543", reason = "only under russh-util on wasm32, which seal-broker is never built for" },
+]
 
 [licenses]
 version = 2

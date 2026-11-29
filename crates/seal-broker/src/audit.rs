@@ -1,7 +1,7 @@
 //! One record per `send`, session or `verify`. Written by seal, so a compromised caller cannot hide its use.
 //!
 //! A record has a fixed schema of identifiers and counts: never headers, bodies or
-//! query strings.
+//! query strings. The one text a caller writes into it is an SSH command.
 
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -58,6 +58,13 @@ pub struct AuditRecord {
     /// For `admit`: the policy each field was to be sealed under, as `field=digest`,
     /// the digest being the SHA-256 of the policy's canonical JSON in base64url.
     pub policies: Vec<String>,
+    /// For an SSH command: the command as the caller sent it. It is the caller's text,
+    /// not a sealed value; a caller keeps its own secrets out of it, on stdin.
+    pub command: Option<String>,
+    /// For an SSH command: the exit status it reported.
+    pub exit_status: Option<u32>,
+    /// For an SSH command: the signal that ended it, such as `KILL`.
+    pub exit_signal: Option<String>,
 }
 
 /// How a request ended.
@@ -215,6 +222,9 @@ mod tests {
             verified: None,
             expires_s: None,
             policies: vec![],
+            command: None,
+            exit_status: None,
+            exit_signal: None,
         }
     }
 
@@ -234,6 +244,9 @@ mod tests {
                 "bytes_out",
                 "caller",
                 "code",
+                "command",
+                "exit_signal",
+                "exit_status",
                 "expires_s",
                 "fields",
                 "host",

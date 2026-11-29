@@ -154,9 +154,19 @@ fn valid_policies() -> Vec<(&'static str, Policy)> {
             )
             .unwrap(),
         ),
+        (
+            "SSH key, for a server with two host keys",
+            builder::ssh_key("sftp.example.com", 22, "ingest", &[SSH_ED25519, SSH_P256]).unwrap(),
+        ),
         ("intake naming two outputs", intake_policy()),
     ]
 }
+
+/// SSH host keys, as `ssh-keygen` writes them.
+const SSH_ED25519: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBWvL3pH6xOwvBt7xdxGzMbq0bTjrix85cxIWAIUkAdU";
+const SSH_P256: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAZnu5P8O1th6SmUzb/RlVOFrGsAm3XWDKS7a1rezL0XPyylxMKn3j9SOITjDWHJhVaa1SD/cGCrN/Iji0e9YDE=";
+const SSH_RSA_1024: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQDDvX9PSQhZleda25tukCRn1+8BTIBbGOdvGP1gG8wiRNwDcxPqD9H4ibBAWpNUaEBqV11u0foHa465TWDkmUHSByoEOjOzrD1vYYeVZ59BnpWcswi9xOTw2etD1qaHjxWv+fgYY9CW3eXpTyjVkkXSmPqF1KLZ7y6Dd5x3tKG05w==";
 
 /// What an intake envelope in the vectors holds: each field's secret, whether it is
 /// text, and the policy it is to be sealed under.
@@ -230,6 +240,12 @@ fn invalid_policies() -> Vec<(&'static str, Value)> {
     let https = json!({ "scheme": "https", "host": "api.example.com" });
     let bearer = json!({ "header": { "name": "Authorization", "format": "Bearer {}" } });
     let token = json!({ "scheme": "https", "host": "auth.example.com", "path_prefix": "/token" });
+    let ssh = |host_key: &str| {
+        json!({
+            "scheme": "ssh", "host": "sftp.example.com", "port": 22,
+            "user": { "literal": "u" }, "host_keys": [host_key]
+        })
+    };
     let jwt = |aud: Value| {
         json!({ "jwt_assertion": {
         "alg": "RS256", "aud": aud, "claims": { "iss": "c" }, "form_field": "assertion", "max_lifetime_s": 300
@@ -334,6 +350,35 @@ fn invalid_policies() -> Vec<(&'static str, Value)> {
             });
             policy
         }),
+        (
+            "SSH destination without host keys",
+            rule(
+                json!({ "scheme": "ssh", "host": "sftp.example.com", "port": 22, "user": { "literal": "u" } }),
+                json!({ "ssh_key": {} }),
+            ),
+        ),
+        (
+            "SSH host key with a comment",
+            rule(
+                ssh(&format!("{SSH_ED25519} root@sftp")),
+                json!({ "ssh_key": {} }),
+            ),
+        ),
+        (
+            "SSH host key whose encoding is another algorithm's",
+            rule(
+                ssh(&SSH_P256.replacen("ecdsa-sha2-nistp256", "ssh-ed25519", 1)),
+                json!({ "ssh_key": {} }),
+            ),
+        ),
+        (
+            "SSH RSA host key of 1024 bits",
+            rule(ssh(SSH_RSA_1024), json!({ "ssh_key": {} })),
+        ),
+        (
+            "SSH login at an HTTP destination",
+            rule(https.clone(), json!({ "ssh_password": {} })),
+        ),
         ("nested response policy", {
             let mut policy = rule(https, bearer);
             policy["rules"][0]["seal_response"] = json!({

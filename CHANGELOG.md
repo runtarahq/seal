@@ -5,6 +5,42 @@ All notable changes to seal are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Security fixes are also announced as
 GitHub Security Advisories.
 
+## [Unreleased]
+
+### Added
+
+- SSH in the policy format: a destination with `scheme: "ssh"`, its `user`, and the
+  `host_keys` the server must prove it holds, pinned as in `known_hosts`; the
+  injections `ssh_key` and `ssh_password`; the limit `ssh_max_session_s`; and the
+  builders `ssh_key` and `ssh_password`. See [`docs/policy.md`](docs/policy.md#ssh).
+- SSH sessions in `seal-broker`: `Broker::open_ssh_session` logs in to the server with
+  a sealed key or password, once the server has proved it holds a pinned host key,
+  opens the `sftp` subsystem, and relays the caller's bytes to it, with an idle timeout
+  and `limits.ssh_max_session` (8 hours by default). seal signs with the key itself,
+  with `ring`. A session is audited when it begins and when it ends. New error codes
+  `SSH_HOST_KEY` and `SSH_AUTH_FAILED`.
+- `rpc ConnectSsh` in `seal.v1` and `SealClient::connect_ssh`, which returns the SFTP
+  channel as a stream for an SFTP client such as `russh-sftp`'s, once seal has checked
+  the host key and logged in: a refusal is an error with its code, not a stream that
+  closes. It needs the `connect` operation. See [`docs/ssh.md`](docs/ssh.md).
+- SSH commands: `SealClient::ssh_exec` runs one command and returns its input and
+  output, its error output, and its exit status or signal. What the user may run is
+  for the server's configuration, such as `ForceCommand` or `command="…"` in
+  `authorized_keys`, not for seal, and a policy does not list commands. A command is
+  held to the server answering keepalives rather than to the idle timeout, and to
+  `ssh_max_session`; one the application drops is sent `TERM`. In `seal.v1`,
+  `SSH_CHANNEL_EXEC` and `command` in `ConnectSshHead`, and `ConnectSsh` replies with
+  `ConnectSshOut`, which adds `stderr` and `exit`.
+- Audit records have `command`, `exit_status` and `exit_signal`, for SSH commands, and
+  are empty otherwise.
+
+### Changed
+
+- `"allow_replication": false` is refused on a destination that is not Postgres, as
+  `true` was. It used to be accepted and dropped. Values already sealed are not
+  affected: a sealed policy has always been written in its canonical form, which leaves
+  the option out.
+
 ## [0.3.1]
 
 ### Changed

@@ -55,10 +55,20 @@ left out.
 Postgres sessions read their password and key through `Sources::part`, above, and hold
 them until the login ends. `postgres-protocol`'s SCRAM keeps its own copies.
 
+SSH sessions read theirs the same way, in `Broker::prepare_ssh_session`, before any
+connection:
+
+| Site | Secret | What it becomes | Verdict |
+|---|---|---|---|
+| `ssh/key.rs` (`UserKey::parse`) | A private key | `ring`'s key pair, read from OpenSSH's format by `ssh-key`, which wipes its private parts, or from PEM by `rustls-pki-types`; the seed of an Ed25519 key in a wiped array | `ring`'s key pair and the decoders' buffers are dependencies' copies |
+| `ssh/key.rs` (`crt_exponent`) | An RSA key's d, p and q | d mod (p − 1) and d mod (q − 1), computed with `crypto-bigint` in wiped integers, then handed to `ring` | Sound |
+| `ssh/session.rs` (`KeySigner`) | The key pair | A signature over the login, appended to russh's buffer; russh never sees the key | Sound |
+| `broker.rs` (`prepare_ssh_session`) | A password | A wiped string, until the login; russh copies it into a string it does not wipe | russh's string is a dependency's copy |
+
 ## Debug output
 
 `Secret`, `PrivateKey`, `BodyInjection`, `sigv4::Signer`, `azure::Signer`,
-`ClientCertMaterial`, `ClientIdentity` and `PgSession` print no secrets: names, scopes
+`ClientCertMaterial`, `ClientIdentity`, `PgSession`, `SshSession` and `UserKey` print no secrets: names, scopes
 and fields only. The suite-wide canary scan checks logs, audit records,
 metrics, errors and response heads for every sealed secret on every run.
 
@@ -72,7 +82,8 @@ Recorded in the [threat model](../threat-model.md#copies-seal-cannot-erase):
 - `rustls`'s client-certificate keys in a TLS configuration;
 - `serde_json`'s reading of a field of a response being sealed, or of the claims a policy
   names in a JWT's payload;
-- `postgres-protocol`'s SCRAM state.
+- `postgres-protocol`'s SCRAM state;
+- russh's copy of an SSH password, and the decoders that read an SSH key.
 
 None can be wiped from outside. Reading any of them needs access to seal's memory,
 which the threat model puts out of scope.

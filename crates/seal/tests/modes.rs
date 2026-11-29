@@ -710,6 +710,322 @@ mode_matrix! {
     };
 }
 
+macro_rules! ssh_fixture {
+    ($name:literal) => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../seal-broker/tests/fixtures/ssh/",
+            $name
+        ))
+    };
+}
+
+const SSH_USER: &str = "ingest";
+const SSH_PASSWORD: &str = "SEALCANARY-ssh-password";
+
+/// A `.pub` file as a rule pins it: the algorithm and the key, without the comment.
+fn ssh_pinned(file: &str) -> String {
+    file.split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn ssh_server() -> seal_testkit::mock_ssh::MockSsh {
+    seal_testkit::mock_ssh::MockSsh::start(seal_testkit::mock_ssh::Setup::from_openssh(
+        ssh_fixture!("host_ed25519"),
+        SSH_USER,
+        SSH_PASSWORD,
+        &[ssh_fixture!("user_ed25519.pub")],
+    ))
+    .await
+}
+
+fn ssh_policy(server: &seal_testkit::mock_ssh::MockSsh, host_key: &str, inject: Value) -> Policy {
+    policy(&json!({ "rules": [{
+        "destination": {
+            "scheme": "ssh", "host": HOST, "port": server.port,
+            "user": { "literal": SSH_USER },
+            "host_keys": [ssh_pinned(host_key)],
+        },
+        "allow_private_destination": true,
+        "inject": inject,
+    }] }))
+}
+
+fn ssh_request(
+    server: &seal_testkit::mock_ssh::MockSsh,
+    name: &str,
+    value: &seal_format::Envelope,
+) -> seal_client::SshConnectRequest {
+    seal_client::SshConnectRequest {
+        keyset: keyset(),
+        item: item(),
+        sealed: std::collections::BTreeMap::from([(field(name), value.clone().into())]),
+        plain: std::collections::BTreeMap::new(),
+        host: HOST.to_owned(),
+        port: server.port,
+        channel: seal_client::SshChannel::Sftp,
+    }
+}
+
+/// The records of SSH sessions, which a session writes when it begins and when it ends.
+async fn ssh_records(instance: &Instance, count: usize) -> Vec<Value> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let records: Vec<Value> = instance
+            .setup
+            .audit_records()
+            .into_iter()
+            .filter(|record| record["op"] == "connect" && record["method"] == "sftp")
+            .collect();
+        if records.len() >= count || std::time::Instant::now() >= deadline {
+            return records;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+mode_matrix! {
+    an_ssh_session_logs_in_with_a_key_and_relays_its_channel => |mode: Mode| async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = ssh_server().await;
+        let instance = start(mode, Options::default(), &[]).await;
+        let key = instance.setup.seal(
+            "key",
+            ssh_fixture!("user_ed25519").as_bytes(),
+            &ssh_policy(&server, ssh_fixture!("host_ed25519.pub"), json!({ "ssh_key": {} })),
+        ).await;
+        let mut stream = instance.client.connect_ssh(ssh_request(&server, "key", &key)).await.unwrap();
+        // The session began before the stream was handed over.
+        let records = ssh_records(&instance, 1).await;
+        assert_eq!(records[0]["outcome"], "started");
+        let large = vec![7_u8; 300_000];
+        stream.write_all(&large).await.unwrap();
+        let mut echo = vec![0; large.len()];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(echo, large);
+        stream.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+        let records = ssh_records(&instance, 2).await;
+        assert_eq!(records[1]["outcome"], "ok");
+        assert_eq!(records[1]["bytes_in"], 300_000);
+        server.seen(|seen| {
+            assert_eq!(seen.subsystems, ["sftp"]);
+            assert_eq!(seen.attempts.last(), Some(&"publickey"));
+        });
+    };
+
+    an_ssh_session_logs_in_with_a_password => |mode: Mode| async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = ssh_server().await;
+        let instance = start(mode, Options::default(), &[]).await;
+        let password = instance.setup.seal(
+            "password",
+            SSH_PASSWORD.as_bytes(),
+            &ssh_policy(&server, ssh_fixture!("host_ed25519.pub"), json!({ "ssh_password": {} })),
+        ).await;
+        let mut stream = instance.client.connect_ssh(ssh_request(&server, "password", &password)).await.unwrap();
+        stream.write_all(b"sftp").await.unwrap();
+        let mut echo = [0; 4];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"sftp");
+        server.seen(|seen| assert_eq!(seen.attempts, ["password"]));
+    };
+
+    an_ssh_server_without_the_pinned_host_key_is_refused_with_its_code => |mode: Mode| async move {
+        let server = ssh_server().await;
+        let instance = start(mode, Options::default(), &[]).await;
+        // Pinned to another Ed25519 key than the server's.
+        let password = instance.setup.seal(
+            "password",
+            SSH_PASSWORD.as_bytes(),
+            &ssh_policy(&server, ssh_fixture!("user_ed25519.pub"), json!({ "ssh_password": {} })),
+        ).await;
+        let error = instance.client.connect_ssh(ssh_request(&server, "password", &password)).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::SshHostKey);
+        server.seen(|seen| assert!(seen.attempts.is_empty(), "no login was tried"));
+        let records = ssh_records(&instance, 1).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["outcome"], "failed");
+        assert_eq!(records[0]["code"], "SSH_HOST_KEY");
+    };
+
+    an_ssh_login_the_server_refuses_is_refused_with_its_code => |mode: Mode| async move {
+        let server = ssh_server().await;
+        let instance = start(mode, Options::default(), &[]).await;
+        let password = instance.setup.seal(
+            "password",
+            b"SEALCANARY-not-the-password",
+            &ssh_policy(&server, ssh_fixture!("host_ed25519.pub"), json!({ "ssh_password": {} })),
+        ).await;
+        let error = instance.client.connect_ssh(ssh_request(&server, "password", &password)).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::SshAuthFailed);
+    };
+
+    an_ssh_session_the_policy_refuses_fails_to_open => |mode: Mode| async move {
+        let server = ssh_server().await;
+        let instance = start(mode, Options::default(), &[]).await;
+        let password = instance.setup.seal(
+            "password",
+            SSH_PASSWORD.as_bytes(),
+            &ssh_policy(&server, ssh_fixture!("host_ed25519.pub"), json!({ "ssh_password": {} })),
+        ).await;
+        let mut request = ssh_request(&server, "password", &password);
+        request.port += 1;
+        let error = instance.client.connect_ssh(request).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::PolicyDenied);
+        server.seen(|seen| assert!(seen.attempts.is_empty()));
+    };
+}
+
+fn exec_request(
+    server: &seal_testkit::mock_ssh::MockSsh,
+    value: &seal_format::Envelope,
+    command: &str,
+) -> seal_client::SshExecRequest {
+    seal_client::SshExecRequest {
+        keyset: keyset(),
+        item: item(),
+        sealed: std::collections::BTreeMap::from([(field("key"), value.clone().into())]),
+        plain: std::collections::BTreeMap::new(),
+        host: HOST.to_owned(),
+        port: server.port,
+        command: command.to_owned(),
+    }
+}
+
+async fn exec_key(
+    instance: &Instance,
+    server: &seal_testkit::mock_ssh::MockSsh,
+) -> seal_format::Envelope {
+    instance
+        .setup
+        .seal(
+            "key",
+            ssh_fixture!("user_ed25519").as_bytes(),
+            &ssh_policy(
+                server,
+                ssh_fixture!("host_ed25519.pub"),
+                json!({ "ssh_key": {} }),
+            ),
+        )
+        .await
+}
+
+/// Reads a command's output and error output to their ends, together.
+async fn exec_output(exec: &mut seal_client::SshExec) -> (Vec<u8>, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (read_out, read_err) = tokio::join!(
+        exec.stdout.read_to_end(&mut out),
+        exec.stderr.read_to_end(&mut err)
+    );
+    read_out.unwrap();
+    read_err.unwrap();
+    (out, err)
+}
+
+/// The records of SSH commands that have ended.
+async fn exec_records(instance: &Instance, count: usize) -> Vec<Value> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let records: Vec<Value> = instance
+            .setup
+            .audit_records()
+            .into_iter()
+            .filter(|record| record["method"] == "exec" && record["outcome"] != "started")
+            .collect();
+        if records.len() >= count || std::time::Instant::now() >= deadline {
+            return records;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+mode_matrix! {
+    an_ssh_command_returns_its_output_error_output_and_exit => |mode: Mode| async move {
+        let server = ssh_server().await;
+        let instance = start(mode, Options::default(), &[]).await;
+        let key = exec_key(&instance, &server).await;
+        let mut exec = instance.client.ssh_exec(exec_request(&server, &key, "echo hello")).await.unwrap();
+        assert_eq!(exec_output(&mut exec).await, (b"hello\n".to_vec(), Vec::new()));
+        assert_eq!(exec.exit.await.unwrap(), seal_client::SshExit::Status(0));
+        let mut exec = instance.client.ssh_exec(exec_request(&server, &key, "fail 3")).await.unwrap();
+        assert_eq!(exec_output(&mut exec).await, (Vec::new(), b"oops\n".to_vec()));
+        assert_eq!(exec.exit.await.unwrap(), seal_client::SshExit::Status(3));
+        let exec = instance.client.ssh_exec(exec_request(&server, &key, "kill")).await.unwrap();
+        assert_eq!(exec.exit.await.unwrap(), seal_client::SshExit::Signal("KILL".to_owned()));
+        let records = exec_records(&instance, 3).await;
+        assert_eq!(records[0]["command"], "echo hello");
+        assert_eq!(records[0]["exit_status"], 0);
+        assert_eq!(records[1]["exit_status"], 3);
+        assert_eq!(records[2]["exit_signal"], "KILL");
+    };
+
+    an_ssh_command_reads_its_input_to_the_end => |mode: Mode| async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = ssh_server().await;
+        let instance = start(mode, Options::default(), &[]).await;
+        let key = exec_key(&instance, &server).await;
+        let exec = instance.client.ssh_exec(exec_request(&server, &key, "cat")).await.unwrap();
+        let seal_client::SshExec { stdout, exit, .. } = exec;
+        let (mut reader, mut writer) = tokio::io::split(stdout);
+        let input = vec![3_u8; 300_000];
+        let (written, echoed) = tokio::join!(
+            async {
+                writer.write_all(&input).await.unwrap();
+                writer.shutdown().await.unwrap();
+            },
+            async {
+                let mut out = Vec::new();
+                reader.read_to_end(&mut out).await.unwrap();
+                out
+            }
+        );
+        let () = written;
+        assert_eq!(echoed, input);
+        assert_eq!(exit.await.unwrap(), seal_client::SshExit::Status(0));
+    };
+
+    an_ssh_command_the_application_drops_is_sent_term => |mode: Mode| async move {
+        let server = ssh_server().await;
+        let instance = start(mode, Options::default(), &[]).await;
+        let key = exec_key(&instance, &server).await;
+        let exec = instance.client.ssh_exec(exec_request(&server, &key, "sleep")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(exec);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while server.seen(|seen| seen.signals.is_empty()) {
+            assert!(std::time::Instant::now() < deadline, "no signal");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        server.seen(|seen| assert_eq!(seen.signals, ["TERM"]));
+        let records = exec_records(&instance, 1).await;
+        assert_eq!(records[0]["outcome"], "cancelled");
+    };
+
+    an_ssh_command_that_is_refused_fails_with_its_code => |mode: Mode| async move {
+        let server = ssh_server().await;
+        let instance = start(mode, Options::default(), &[]).await;
+        let key = exec_key(&instance, &server).await;
+        let error = instance.client.ssh_exec(exec_request(&server, &key, "refuse")).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::PolicyDenied);
+        let error = instance.client.ssh_exec(exec_request(&server, &key, "")).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        let wrong_host = instance.setup.seal(
+            "key",
+            ssh_fixture!("user_ed25519").as_bytes(),
+            &ssh_policy(&server, ssh_fixture!("user_ed25519.pub"), json!({ "ssh_key": {} })),
+        ).await;
+        let error = instance.client.ssh_exec(exec_request(&server, &wrong_host, "echo hi")).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::SshHostKey);
+        server.seen(|seen| assert_eq!(seen.commands, ["refuse"]));
+    };
+}
+
 /// The harness's scan finds a sealed secret wherever seal wrote it: here, planted in
 /// the audit file.
 #[tokio::test]

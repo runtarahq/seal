@@ -93,8 +93,8 @@ host the request named.
 A pattern sends the secret to whoever can serve a name under the domain. Use one only
 for a domain whose every name is the provider's: not one where customers get names of
 their own, such as a hosting or storage domain, where anyone could register a name and
-ask for the credential. A Postgres destination, a `jwt_assertion` rule and a client
-certificate's `server_name` take one host and no pattern.
+ask for the credential. A Postgres or SSH destination, a `jwt_assertion` rule and a
+client certificate's `server_name` take one host and no pattern.
 
 ### Postgres
 
@@ -115,6 +115,42 @@ certificate's `server_name` take one host and no pattern.
 |---|---|
 | `user` | The user a session logs in as |
 | `tls` | `"verify_full"` (the default) checks the configured roots and the host name, or `{ "ca": "…" }` a specific CA in PEM. `"unverified"` and `"plaintext"` are [weakening options](#weakening-options) |
+
+### SSH
+
+```json
+{
+  "rules": [{
+    "destination": {
+      "scheme": "ssh", "host": "sftp.example.com", "port": 22,
+      "user": { "literal": "ingest" },
+      "host_keys": [
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBWvL3pH6xOwvBt7xdxGzMbq0bTjrix85cxIWAIUkAdU",
+        "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAZnu5P8O1th6SmUzb/RlVOFrGsAm3XWDKS7a1rezL0XPyylxMKn3j9SOITjDWHJhVaa1SD/cGCrN/Iji0e9YDE="
+      ]
+    },
+    "inject": { "ssh_key": {} }
+  }]
+}
+```
+
+| Option | Meaning |
+|---|---|
+| `user` | The user a session logs in as |
+| `host_keys` | The host keys the server may prove it holds, from one to eight, each written as in `known_hosts` or a `.pub` file with no comment: the algorithm, one space, and the key in padded base64. A server that holds none of them is refused before any credential is sent. More than one lets a server change its key without the value being sealed again |
+
+A host key is `ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`,
+`ecdsa-sha2-nistp521`, or `ssh-rsa` of 2048 to 16384 bits with an odd exponent from 3
+to 2³³−1. A key is checked for its structure and refused if it is not written in its
+one form, so the policy has one canonical form. `ssh-keyscan -t ed25519 sftp.example.com` prints a server's key; check
+it against the server's own copy, such as `ssh-keygen -lf
+/etc/ssh/ssh_host_ed25519_key.pub` on the server, before sealing it.
+
+What a session can do once logged in, such as SFTP only, read-only, within a directory,
+or which commands it may run, is for the server's configuration of the user, as a
+Postgres role's privileges are for the database. [`ssh.md`](ssh.md) has how an
+application uses a session or runs a command, and examples of such a configuration for
+OpenSSH.
 
 ## Injections
 
@@ -403,6 +439,44 @@ options above.
     "user": { "literal": "app_user" }
   },
   "inject": { "pg_password": { "require_channel_binding": true } }
+}] }
+```
+
+### `ssh_key`
+
+The secret is an SSH private key with no passphrase: Ed25519, ECDSA on P-256 or P-384,
+or RSA of 2048 to 4096 bits. It may be in OpenSSH's format, as `ssh-keygen` writes it,
+or PEM, as PKCS #8 (`BEGIN PRIVATE KEY`) or, for RSA, PKCS #1 (`BEGIN RSA PRIVATE
+KEY`). seal signs the login with it, and the server never sees the key; an RSA key signs
+with SHA-512 or SHA-256, never SHA-1. A key that cannot be used is refused before seal
+connects. Needs an SSH destination.
+
+```json
+{ "rules": [{
+  "destination": {
+    "scheme": "ssh", "host": "sftp.example.com", "port": 22,
+    "user": { "field": "user" },
+    "host_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBWvL3pH6xOwvBt7xdxGzMbq0bTjrix85cxIWAIUkAdU"]
+  },
+  "inject": { "ssh_key": {} },
+  "plain": ["user"]
+}] }
+```
+
+### `ssh_password`
+
+The secret is the password of an SSH login. Unlike a key, the password itself reaches
+the server, so the destination's host keys are what keeps it from anyone else. Prefer
+`ssh_key` where the server allows it.
+
+```json
+{ "rules": [{
+  "destination": {
+    "scheme": "ssh", "host": "sftp.example.com", "port": 22,
+    "user": { "literal": "ingest" },
+    "host_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBWvL3pH6xOwvBt7xdxGzMbq0bTjrix85cxIWAIUkAdU"]
+  },
+  "inject": { "ssh_password": {} }
 }] }
 ```
 
@@ -701,7 +775,8 @@ raise seal's memory ceiling. None may be zero.
     "first_byte_timeout_s": 30,
     "buffered_total_timeout_s": 30,
     "max_stream_duration_s": 3600,
-    "pg_max_session_s": 3600
+    "pg_max_session_s": 3600,
+    "ssh_max_session_s": 3600
   }
 }] }
 ```
@@ -776,6 +851,8 @@ plain HTTP and private addresses have to be written out. An endpoint's host may 
 | `registered_webhook_token(register_url, path_prefix, token_field, url_field, webhook_url)` | Such a token that is also sent when the webhook is registered, with a secret [in the path](#path), and only for that webhook's URL: Telegram's `setWebhook` |
 | `postgres(host, port, user)` | A Postgres password, with SCRAM only and the server verified |
 | `postgres_with_tls(host, port, user, tls)` | A Postgres password, with SCRAM only, for a server verified against its own CA or [not verified](postgres.md#servers-that-cannot-be-verified) |
+| `ssh_key(host, port, user, host_keys)` | An SSH private key, for a server holding one of `host_keys` |
+| `ssh_password(host, port, user, host_keys)` | An SSH password, for a server holding one of `host_keys` |
 
 A part of a composite credential comes from a `PartSource`: `Literal` fixes it in the policy,
 `Plain` lists it in `plain`, and `Sealed` generates a companion policy for that field, returned

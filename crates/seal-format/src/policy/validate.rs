@@ -17,6 +17,7 @@ const MAX_DEFINITIONS: usize = 8;
 const MAX_SEALED_FIELDS: usize = 8;
 const MAX_EXPOSED_CLAIMS: usize = 8;
 const MAX_DATABASES: usize = 64;
+const MAX_HOST_KEYS: usize = 8;
 const MAX_JWT_LIFETIME_S: u16 = 300;
 const MAX_NAME_BYTES: usize = 256;
 const MAX_AUDIENCE_BYTES: usize = 2048;
@@ -245,6 +246,24 @@ fn destination(destination: &Destination) -> Result<(), FormatError> {
                 PgTls::Ca(ca) => pem(ca),
             }
         }
+        Destination::Ssh {
+            host,
+            port,
+            user,
+            host_keys,
+        } => {
+            require(!host.is_pattern(), "an SSH host cannot be a pattern")?;
+            require(*port != 0, "port is zero")?;
+            part(user)?;
+            require(
+                !host_keys.is_empty() && host_keys.len() <= MAX_HOST_KEYS,
+                "an SSH destination needs between 1 and 8 host keys",
+            )?;
+            for (index, key) in host_keys.iter().enumerate() {
+                require(!host_keys[..index].contains(key), "a host key repeats")?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -411,7 +430,7 @@ fn inject(inject: &Inject) -> Result<(), FormatError> {
             !(*require_channel_binding && (*allow_md5 || *allow_cleartext_password)),
             "require_channel_binding cannot go with allow_md5 or allow_cleartext_password",
         ),
-        Inject::Companion { .. } => Ok(()),
+        Inject::SshKey {} | Inject::SshPassword {} | Inject::Companion { .. } => Ok(()),
     }
 }
 
@@ -466,14 +485,17 @@ fn injection_fits_destination(rule: &Rule) -> Result<(), FormatError> {
             tls.verifies_the_server(),
             "a client certificate needs a verified server",
         ),
-        (Destination::Postgres { .. } | Destination::Http { .. }, Inject::Companion { .. }) => {
-            Ok(())
-        }
+        (_, Inject::Companion { .. })
+        | (Destination::Ssh { .. }, Inject::SshKey {} | Inject::SshPassword {}) => Ok(()),
         (Destination::Postgres { .. }, _) => {
             refuse("a Postgres rule injects a password or a client certificate")
         }
+        (Destination::Ssh { .. }, _) => refuse("an SSH rule injects a private key or a password"),
         (Destination::Http { .. }, Inject::PgPassword { .. }) => {
             refuse("an HTTP rule cannot inject a Postgres password")
+        }
+        (Destination::Http { .. }, Inject::SshKey {} | Inject::SshPassword {}) => {
+            refuse("an HTTP rule cannot inject an SSH login")
         }
         (
             Destination::Http {
@@ -572,6 +594,7 @@ fn limits(limits: &RuleLimits) -> Result<(), FormatError> {
         limits.buffered_total_timeout_s,
         limits.max_stream_duration_s,
         limits.pg_max_session_s,
+        limits.ssh_max_session_s,
     ];
     require(
         limits.buffer_cap_bytes != Some(0) && !timeouts.contains(&Some(0)),

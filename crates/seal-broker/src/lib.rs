@@ -19,11 +19,12 @@ pub mod pg;
 mod presign;
 pub mod relay;
 pub mod response_seal;
+pub mod ssh;
 pub mod target;
 pub mod verify;
 
 pub use broker::{
     AdmitOutput, AdmitRequest, Broker, BrokerConfig, ConnectRequest, Environment, Limits,
-    Presented, PresignRequest, SendRequest, SendResponse, VerifyRequest,
+    Presented, PresignRequest, SendRequest, SendResponse, SshConnectRequest, VerifyRequest,
 };
 pub use error::{BrokerError, ErrorCode};

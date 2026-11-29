@@ -67,6 +67,8 @@ the same code.
 | `UPSTREAM_CONNECT`, `UPSTREAM_TLS`, `UPSTREAM_RESET` | The provider could not be reached, or failed | Yes |
 | `UPSTREAM_TIMEOUT` | No progress within a timeout | Yes |
 | `PG_AUTH_FAILED` | A Postgres login failed | No |
+| `SSH_HOST_KEY` | An SSH server did not prove it holds any of the rule's pinned host keys, so nothing was sent to it: the server's key changed, or something is in its place | No |
+| `SSH_AUTH_FAILED` | An SSH login failed, or an RSA key's server takes only SHA-1 signatures | No |
 | `LIMIT_EXCEEDED` | A rate or concurrency limit was reached | Yes |
 | `INTAKE_STALE` | An intake envelope is past its `not_after`, or a policy is not the one it names for a field. Not as it is: make a new offer and have the secret sealed again | No |
 | `INTAKE_INVALID` | An intake envelope's secret is not an object of fields, a field that is not optional is absent, or one does not fit in a value | No |
@@ -163,3 +165,30 @@ would send them to a server, and seal's are the server side. seal logs in, then 
 A failure during the login reaches the caller as a Postgres `ErrorResponse` in the data;
 seal then ends the stream with a `Trailer` naming the code. A cancel is a session of its
 own whose only bytes are a `CancelRequest`.
+
+## `ConnectSsh`
+
+An SSH session ([`ssh.md`](ssh.md)). The first message is a `ConnectSshHead`: the
+keyset, item, sealed and plain fields, `items` for shared values, the server's host and
+port as in `ConnectHead`, the `channel` to open, `SSH_CHANNEL_SFTP` or
+`SSH_CHANNEL_EXEC`, and for a command, the `command`, at most 4096 bytes. It needs the
+`connect` operation, and is audited as `connect`.
+
+seal answers only once the channel is open: it has checked the caller, opened the
+values and checked the policy, connected, seen the server prove a pinned host key,
+logged in and been granted the subsystem or had the command taken. Any refusal or
+failure up to then is a status, with no messages, such as `SSH_HOST_KEY` or
+`SSH_AUTH_FAILED`: what the channel carries, such as SFTP, has no way to report seal's
+errors.
+
+After that, the caller's `data` messages are what it sends on the channel, and seal's
+`ConnectSshOut` messages are what the server sends: `data`, and for a command `stderr`
+for its error output. The caller ends its side, which for a command is the end of its
+input, by ending its stream. A command's reply ends with `exit`, its exit status or the
+name of the signal that ended it, after all its output. A failure after the channel
+opened, such as the idle timeout or the session's limit, ends the stream with a
+`Trailer` naming the code instead.
+
+A caller that resets the call before a command ends, or stops taking the reply, has
+gone away: seal sends the command `TERM`, closes the channel, and records the session
+as `cancelled`.

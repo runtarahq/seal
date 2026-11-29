@@ -173,7 +173,8 @@ jobs:
           SEAL_TEST_BIN="$PWD/scripts/seal-in-container.sh" \
             cargo test --package seal --features aws-kms --test modes --test oauth --test service --locked
 
-  # RustFS, Azurite and Postgres 14 to 18, with images pinned by digest in seal-testkit.
+  # RustFS, Azurite, Postgres 14 to 18 and OpenSSH, with images pinned by digest in
+  # seal-testkit.
   containers:
     runs-on: ubuntu-latest
     steps:
@@ -183,6 +184,7 @@ jobs:
       - run: rustup toolchain install
       - run: cargo test --package seal --test containers --locked -- --ignored
       - run: cargo test --package seal --test postgres --locked -- --ignored
+      - run: cargo test --package seal --test ssh --locked -- --ignored
       - run: cargo test --package seal-keys --lib --locked s3::tests -- --ignored
 
   test-macos:

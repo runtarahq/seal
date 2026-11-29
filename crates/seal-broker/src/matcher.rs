@@ -69,6 +69,13 @@ pub enum Endpoint<'a> {
         /// The port.
         port: u16,
     },
+    /// An SSH server.
+    Ssh {
+        /// The host, as the caller named it.
+        host: &'a str,
+        /// The port.
+        port: u16,
+    },
 }
 
 /// What a caller asks for, without the secrets.
@@ -238,6 +245,11 @@ fn rule_matches(rule: &Rule, head: &RequestHead<'_>) -> bool {
             seal_format::policy::Destination::Postgres { host: allowed, port: allowed_port, .. }
                 if allowed.as_str() == host && *allowed_port == port
         ),
+        Endpoint::Ssh { host, port } => matches!(
+            &rule.destination,
+            seal_format::policy::Destination::Ssh { host: allowed, port: allowed_port, .. }
+                if allowed.as_str() == host && *allowed_port == port
+        ),
     }
 }
 
@@ -256,11 +268,13 @@ fn signs_only_for_its_exact_endpoint(rule: &Rule, target: &Target) -> bool {
     }
 }
 
-/// The other parts of a credential a rule names: its injection's, and a Postgres
-/// destination's user.
+/// The other parts of a credential a rule names: its injection's, and a Postgres or
+/// SSH destination's user.
 fn rule_parts(rule: &Rule) -> Vec<&Part> {
     let mut parts = parts_of(&rule.inject);
-    if let seal_format::policy::Destination::Postgres { user, .. } = &rule.destination {
+    if let seal_format::policy::Destination::Postgres { user, .. }
+    | seal_format::policy::Destination::Ssh { user, .. } = &rule.destination
+    {
         parts.push(user);
     }
     parts
@@ -306,6 +320,8 @@ fn parts_of(inject: &Inject) -> Vec<&Part> {
         | Inject::JsonField { .. }
         | Inject::JwtAssertion { .. }
         | Inject::PgPassword { .. }
+        | Inject::SshKey {}
+        | Inject::SshPassword {}
         | Inject::Companion { .. } => Vec::new(),
     }
 }
@@ -465,6 +481,7 @@ fn placements_of(inject: &Inject) -> Vec<Placement> {
         ],
         Inject::ClientCert { .. } => vec![Placement::Unique("client certificate")],
         Inject::PgPassword { .. } => vec![Placement::Unique("Postgres login")],
+        Inject::SshKey {} | Inject::SshPassword {} => vec![Placement::Unique("SSH login")],
         Inject::Companion { .. } => Vec::new(),
     }
 }
@@ -715,6 +732,7 @@ fn strictest_limits<'a>(rules: impl Iterator<Item = &'a Rule>) -> RuleLimits {
             ),
             max_stream_duration_s: tighter(all.max_stream_duration_s, limits.max_stream_duration_s),
             pg_max_session_s: tighter(all.pg_max_session_s, limits.pg_max_session_s),
+            ssh_max_session_s: tighter(all.ssh_max_session_s, limits.ssh_max_session_s),
         })
 }
 
@@ -811,4 +829,69 @@ pub fn postgres_terms(
     let terms =
         terms.ok_or_else(|| BrokerError::new(ErrorCode::PolicyDenied, "nothing logs in"))?;
     Ok(terms)
+}
+
+/// What the matched rules allow for an SSH session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshTerms {
+    /// The user to log in as.
+    pub user: Part,
+    /// The host keys the server must prove it holds one of.
+    pub host_keys: Vec<seal_format::policy::SshHostKey>,
+    /// The field holding the key or the password, and which it is.
+    pub login: SshLogin,
+}
+
+/// How an SSH session logs in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SshLogin {
+    /// With a private key, in this field.
+    Key(FieldName),
+    /// With a password, in this field.
+    Password(FieldName),
+}
+
+/// The terms of an SSH session, from a plan made for an SSH endpoint. One value logs
+/// in; others the plan holds are companions its rule names, such as the user.
+///
+/// # Errors
+///
+/// [`ErrorCode::PolicyDenied`] if no value logs in, or a matched rule is not for SSH.
+pub fn ssh_terms(
+    policies: &BTreeMap<FieldName, Policy>,
+    plan: &Plan,
+) -> Result<SshTerms, BrokerError> {
+    let denied =
+        |detail, field: &FieldName| BrokerError::for_field(ErrorCode::PolicyDenied, detail, field);
+    // The placements allow one SSH login, and nothing else is a primary at an SSH
+    // destination; checked again here, since a session acts on what this returns.
+    let [injection] = plan.injections.as_slice() else {
+        return Err(BrokerError::new(
+            ErrorCode::PolicyDenied,
+            "an SSH session needs exactly one login",
+        ));
+    };
+    let field = &injection.field;
+    let rule = policies
+        .get(field)
+        .and_then(|policy| policy.rules.get(injection.rule_index))
+        .ok_or_else(|| {
+            BrokerError::for_field(ErrorCode::Internal, "a matched rule is missing", field)
+        })?;
+    let seal_format::policy::Destination::Ssh {
+        user, host_keys, ..
+    } = &rule.destination
+    else {
+        return Err(denied("this rule is not for an SSH server", field));
+    };
+    let login = match &injection.inject {
+        Inject::SshKey {} => SshLogin::Key(field.clone()),
+        Inject::SshPassword {} => SshLogin::Password(field.clone()),
+        _ => return Err(denied("this rule does not log in to SSH", field)),
+    };
+    Ok(SshTerms {
+        user: user.clone(),
+        host_keys: host_keys.clone(),
+        login,
+    })
 }

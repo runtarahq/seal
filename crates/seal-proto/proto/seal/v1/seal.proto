@@ -10,6 +10,11 @@ service Seal {
   rpc Send(stream SendIn) returns (stream SendOut);
   // A Postgres session using sealed values.
   rpc Connect(stream ConnectIn) returns (stream ConnectOut);
+  // An SSH session using a sealed key or password. seal logs in and opens the channel
+  // the head names, the SFTP subsystem or one command; the data messages then carry
+  // that channel's bytes. A command's reply also has its error output, and ends with
+  // how it exited; any reply ends with a trailer on failure, as for Connect.
+  rpc ConnectSsh(stream ConnectSshIn) returns (stream ConnectSshOut);
   // Whether a message's authentication code was made with a sealed secret, such as a
   // webhook's signature. The first message is the head, then message chunks, then an
   // end. The code is never computed for the caller.
@@ -116,6 +121,57 @@ message ConnectOut {
   oneof f {
     bytes data = 1;
     Trailer trailer = 2;
+  }
+}
+
+message ConnectSshIn {
+  oneof f {
+    ConnectSshHead head = 1;
+    bytes data = 2;
+  }
+}
+
+message ConnectSshHead {
+  string keyset = 1;
+  string item = 2;
+  map<string, string> sealed = 3;
+  map<string, string> plain = 4;
+  string host = 5;
+  uint32 port = 6;
+  // Field name to item, for a shared value from another record, as in SendHead.
+  map<string, string> items = 7;
+  SshChannel channel = 8;
+  // For SSH_CHANNEL_EXEC: the command, as the server's shell for the user runs it. At
+  // most 4096 bytes. Empty for any other channel.
+  string command = 9;
+}
+
+// The channel an SSH session opens.
+enum SshChannel {
+  SSH_CHANNEL_UNSPECIFIED = 0;
+  // The `sftp` subsystem.
+  SSH_CHANNEL_SFTP = 1;
+  // One command.
+  SSH_CHANNEL_EXEC = 2;
+}
+
+message ConnectSshOut {
+  oneof f {
+    // What the channel carries: for a command, its output.
+    bytes data = 1;
+    Trailer trailer = 2;
+    // A command's error output.
+    bytes stderr = 3;
+    // How a command ended. The last message of a command's reply.
+    SshExit exit = 4;
+  }
+}
+
+message SshExit {
+  oneof f {
+    uint32 status = 1;
+    // The signal's name, as SSH names it, such as `KILL`.
+    string signal = 2;
   }
 }
 
@@ -248,4 +304,6 @@ enum ErrorCode {
   INTERNAL = 18;
   INTAKE_STALE = 19;
   INTAKE_INVALID = 20;
+  SSH_HOST_KEY = 21;
+  SSH_AUTH_FAILED = 22;
 }

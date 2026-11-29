@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use super::{
     AwsScope, AzureService, Definition, Destination, HmacHash, Host, Inject, JwtAlg, JwtAudience,
     JwtClaims, JwtHeader, Part, PayloadMode, PgTls, Policy, ResponseFormat, Rule, Scheme,
-    SealResponse, SealedField, Verify,
+    SealResponse, SealedField, SshHostKey, Verify,
 };
 use crate::error::FormatError;
 use crate::id::{FieldName, PolicyName};
@@ -498,6 +498,59 @@ pub fn postgres_with_tls(
     )))
 }
 
+/// An SSH private key, for a server that proves it holds one of `host_keys`, each
+/// written as in `known_hosts`: `ssh-ed25519 AAAA…`.
+///
+/// # Errors
+///
+/// Returns [`FormatError::InvalidPolicy`] if the host, port, user or host keys are not
+/// valid.
+pub fn ssh_key(
+    host: &str,
+    port: u16,
+    user: &str,
+    host_keys: &[&str],
+) -> Result<Policy, FormatError> {
+    ssh(host, port, user, host_keys, Inject::SshKey {})
+}
+
+/// An SSH password, for a server that proves it holds one of `host_keys`. The server
+/// receives the password itself, so prefer [`ssh_key`] where the server allows it.
+///
+/// # Errors
+///
+/// Returns [`FormatError::InvalidPolicy`] if the host, port, user or host keys are not
+/// valid.
+pub fn ssh_password(
+    host: &str,
+    port: u16,
+    user: &str,
+    host_keys: &[&str],
+) -> Result<Policy, FormatError> {
+    ssh(host, port, user, host_keys, Inject::SshPassword {})
+}
+
+fn ssh(
+    host: &str,
+    port: u16,
+    user: &str,
+    host_keys: &[&str],
+    inject: Inject,
+) -> Result<Policy, FormatError> {
+    finish(Policy::from_rule(Rule::new(
+        Destination::Ssh {
+            host: Host::new(host)?,
+            port,
+            user: Part::Literal(user.to_owned()),
+            host_keys: host_keys
+                .iter()
+                .map(|key| SshHostKey::new(*key))
+                .collect::<Result<_, _>>()?,
+        },
+        inject,
+    )))
+}
+
 impl Policy {
     fn from_rule(rule: Rule) -> Self {
         Self {
@@ -646,7 +699,7 @@ fn exact_endpoint(url: &str) -> Result<Destination, FormatError> {
             path_prefix: None,
             path: Some(exact),
         }),
-        other @ Destination::Postgres { .. } => Ok(other),
+        other @ (Destination::Postgres { .. } | Destination::Ssh { .. }) => Ok(other),
     }
 }
 
@@ -701,7 +754,7 @@ mod tests {
             Destination::Http {
                 host, path_prefix, ..
             } => (host.as_str().to_owned(), path_prefix.clone()),
-            Destination::Postgres { .. } => panic!("not HTTP"),
+            Destination::Postgres { .. } | Destination::Ssh { .. } => panic!("not HTTP"),
         }
     }
 
@@ -1328,6 +1381,40 @@ mod tests {
         let policies = oauth_client(&oauth(OAuthClientAuth::ClientSecretPost)).unwrap();
         assert!(!policies.client.shared);
         assert!(policies.client.rules[0].require_form.is_empty());
+    }
+
+    #[test]
+    fn ssh_builders_pin_host_keys_and_refuse_invalid_inputs() {
+        use crate::policy::ssh::tests::{ED25519, P256};
+
+        let key_policy = ssh_key("sftp.example.com", 22, "ingest", &[ED25519, P256]).unwrap();
+        assert_eq!(key_policy.rules[0].inject, Inject::SshKey {});
+        assert!(matches!(
+            &key_policy.rules[0].destination,
+            Destination::Ssh {
+                host,
+                port: 22,
+                user: Part::Literal(user),
+                host_keys,
+            } if host.as_str() == "sftp.example.com" && user == "ingest" && host_keys.len() == 2
+        ));
+        let canonical = key_policy.canonical_json().unwrap();
+        assert_eq!(Policy::from_json(&canonical).unwrap(), key_policy);
+
+        let password_policy = ssh_password("sftp.example.com", 2222, "ingest", &[ED25519]).unwrap();
+        assert_eq!(password_policy.rules[0].inject, Inject::SshPassword {});
+        assert_eq!(password_policy.rules[0].destination.effective_port(), 2222);
+
+        for builder in [ssh_key, ssh_password] {
+            builder("*.example.com", 22, "u", &[ED25519]).unwrap_err();
+            builder("SFTP.example.com", 22, "u", &[ED25519]).unwrap_err();
+            builder("sftp.example.com", 0, "u", &[ED25519]).unwrap_err();
+            builder("sftp.example.com", 22, "", &[ED25519]).unwrap_err();
+            builder("sftp.example.com", 22, "a\nb", &[ED25519]).unwrap_err();
+            builder("sftp.example.com", 22, "u", &[]).unwrap_err();
+            builder("sftp.example.com", 22, "u", &[ED25519, ED25519]).unwrap_err();
+            builder("sftp.example.com", 22, "u", &["ssh-ed25519 AAAA"]).unwrap_err();
+        }
     }
 
     #[test]

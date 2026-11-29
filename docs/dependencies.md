@@ -5,7 +5,7 @@ where each crate that touches a secret or a security decision is one we chose
 deliberately. `cargo deny` and `cargo audit` check the whole tree on every push and
 nightly; `deny.toml` sets the allowed licenses and sources.
 
-The shipped binary's tree has about 256 crates (`cargo tree -e normal`). Development
+The shipped binary's tree has about 315 crates (`cargo tree -e normal`). Development
 dependencies are listed separately.
 
 ## Cryptography and secrets
@@ -17,6 +17,8 @@ dependencies are listed separately.
 | `rustls`, `tokio-rustls` | TLS toward providers, Postgres, a KMS and a bucket of keys, and mTLS from callers | `seal-keys`, `seal-broker`, `seal-client`, `seal` | `ring` provider only; no `aws-lc-rs`, so no C build |
 | `webpki-roots` | The public roots providers and a KMS are verified against | `seal-broker`, `seal-keys` | Mozilla's set, compiled in; operators add more |
 | `postgres-protocol` | SCRAM-SHA-256(-PLUS) and the MD5 hash for Postgres logins | `seal-broker` | From the `rust-postgres` project; its SCRAM state is not wiped (threat model) |
+| `russh` | The SSH client: key exchange, the transport's encryption, checking the server's host key, the login, and channels | `seal-broker` | `ring` for its crypto, so no `aws-lc-rs` and no C build, and no compression. Brings `ssh-key`, at a release candidate (`0.7.0-rc`), for reading and writing keys. Its `rsa` feature is on only so that it can check an RSA host key's signature, which uses the public key alone: seal signs with a user's key itself, with `ring`, and never hands russh a private key. The `rsa` crate's signing is not constant-time (RUSTSEC-2023-0071) and is not used. Under it, `russh-util` depends on `chrono` only for wasm32, which `seal-broker` is never built for: that one advisory is ignored in `deny.toml` |
+| `crypto-bigint` | d mod (p − 1) and d mod (q − 1) for an RSA key in OpenSSH's format, which leaves them out and `ring` needs them | `seal-broker` | RustCrypto, constant-time, and already in the tree under `russh` |
 | `sha2` | The digest an intake policy names a policy by | `seal-format` | RustCrypto, and already there under `hpke`. Not `ring`, which `seal-format` does not have: it builds for WebAssembly |
 | `zeroize` | Wiping buffers that hold secrets | all but `seal-proto` | |
 | `getrandom` | Randomness for sealing, in the WASM build too | `seal-format` | |
@@ -84,6 +86,8 @@ image is built with it. With it the binary's tree has about 50 more crates.
 | `trybuild` | Compile-fail tests: opening code is absent from the sealing build |
 | `aws-sigv4`, `aws-credential-types` | Cross-checking seal's SigV4 against the AWS SDK's |
 | `tokio-postgres` | The client in Postgres tests |
+| `russh-sftp` | The SFTP client in SSH tests, over the stream `connect_ssh` returns |
+| `russh`, in `seal-testkit` | The SSH server in tests |
 | `futures-core` | Test bodies |
 | `libfuzzer-sys` | Fuzz targets, in their own workspace |
 

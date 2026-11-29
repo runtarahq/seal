@@ -769,13 +769,26 @@ fn limits_merge_to_the_strictest() {
         .decide(&fields(&[
             (
                 "a",
-                limited("A", json!({ "idle_timeout_s": 30, "connect_timeout_s": 5 })),
+                limited(
+                    "A",
+                    json!({
+                        "idle_timeout_s": 30,
+                        "connect_timeout_s": 5,
+                        "pg_max_session_s": 1800,
+                        "ssh_max_session_s": 900
+                    }),
+                ),
             ),
             (
                 "b",
                 limited(
                     "B",
-                    json!({ "idle_timeout_s": 10, "buffer_cap_bytes": 100 }),
+                    json!({
+                        "idle_timeout_s": 10,
+                        "buffer_cap_bytes": 100,
+                        "pg_max_session_s": 600,
+                        "ssh_max_session_s": 300
+                    }),
                 ),
             ),
             (
@@ -788,6 +801,8 @@ fn limits_merge_to_the_strictest() {
     assert_eq!(plan.limits.connect_timeout_s, Some(5));
     assert_eq!(plan.limits.buffer_cap_bytes, Some(100));
     assert_eq!(plan.limits.first_byte_timeout_s, None);
+    assert_eq!(plan.limits.pg_max_session_s, Some(600));
+    assert_eq!(plan.limits.ssh_max_session_s, Some(300));
 }
 
 // Errors.
@@ -1434,5 +1449,30 @@ fn a_path_below_the_revocation_endpoint_is_not_sent_the_client_secret() {
         request.method = Method::Post;
         let plan = request.decide(&presented).unwrap();
         assert_eq!(plan.rules[&field("client_secret")], rule, "{url}");
+    }
+}
+
+// SSH values, which no endpoint serves yet.
+
+#[test]
+fn an_ssh_value_is_refused_at_an_http_or_postgres_endpoint() {
+    const HOST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBWvL3pH6xOwvBt7xdxGzMbq0bTjrix85cxIWAIUkAdU";
+    for host in ["api.example.com", "db.example.com"] {
+        for login in [
+            builder::ssh_key(host, 443, "u", &[HOST_KEY]).unwrap(),
+            builder::ssh_password(host, 5432, "u", &[HOST_KEY]).unwrap(),
+        ] {
+            let policies = fields(&[("login", login)]);
+            assert_eq!(
+                refusal(Request::to("https://api.example.com/").decide(&policies)),
+                ErrorCode::PolicyDenied
+            );
+            let plain = BTreeSet::new();
+            assert_eq!(
+                refusal(decide(&policies, &pg_head(5432, &plain))),
+                ErrorCode::PolicyDenied
+            );
+        }
     }
 }

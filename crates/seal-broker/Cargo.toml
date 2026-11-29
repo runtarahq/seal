@@ -36,6 +36,13 @@ webpki-roots = "1"
 zeroize = "1"
 quick-xml = { version = "0.42", default-features = false }
 postgres-protocol = "0.6"
+# The SSH client. `ring` for its crypto, not `aws-lc-rs`, and no compression. `rsa`
+# only so that it can verify an RSA host key's signature: seal signs with a user's key
+# itself, with `ring`, and never hands russh a private key.
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
+# d mod (p - 1) and d mod (q - 1) for an RSA key in OpenSSH's format, which leaves them
+# out and `ring` needs them. Already in the tree under russh.
+crypto-bigint = { version = "0.7", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 base64 = "0.23"

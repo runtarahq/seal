@@ -1,5 +1,6 @@
-//! Providers in containers, run with the `docker` command: RustFS for S3 and Azurite
-//! for Azure Storage. Each container is removed when its handle is dropped.
+//! Providers in containers, run with the `docker` command: RustFS for S3, Azurite for
+//! Azure Storage, Postgres, and OpenSSH. Each container is removed when its handle is
+//! dropped.
 //!
 //! Images are pinned by digest. Tests that need them are ignored by default and run
 //! in CI's container job, or with `cargo test -- --ignored` where Docker is running.
@@ -61,8 +62,34 @@ impl Container {
     /// cannot be started.
     #[must_use]
     pub fn start(image: &str, ports: &[u16], env: &[(&str, &str)], args: &[&str]) -> Option<Self> {
+        Self::run(image, None, ports, env, args)
+    }
+
+    /// As [`Container::start`], in place of the image's entrypoint: for an image whose
+    /// entrypoint is an init system that would start services of its own.
+    #[must_use]
+    pub fn start_entrypoint(
+        image: &str,
+        entrypoint: &str,
+        ports: &[u16],
+        env: &[(&str, &str)],
+        args: &[&str],
+    ) -> Option<Self> {
+        Self::run(image, Some(entrypoint), ports, env, args)
+    }
+
+    fn run(
+        image: &str,
+        entrypoint: Option<&str>,
+        ports: &[u16],
+        env: &[(&str, &str)],
+        args: &[&str],
+    ) -> Option<Self> {
         let mut command = Command::new("docker");
         command.args(["run", "-d", "--rm"]);
+        if let Some(entrypoint) = entrypoint {
+            command.args(["--entrypoint", entrypoint]);
+        }
         for port in ports {
             command.args(["-p", &format!("127.0.0.1::{port}")]);
         }
@@ -293,4 +320,120 @@ async fn offers_tls(port: u16) -> bool {
         tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut answer)).await,
         Ok(Ok(_))
     ) && answer[0] == b'S'
+}
+
+/// An image with OpenSSH's `sshd`, built with PAM, and its `internal-sftp`.
+pub const OPENSSH_IMAGE: &str = "lscr.io/linuxserver/openssh-server@sha256:c8431b8982e7eb3935ebf9c46607d19c6417e39c12ce884cc66945df2e9334e8";
+
+/// The length of `files/large.bin`: several SFTP reads, and several SSH windows.
+pub const OPENSSH_LARGE_FILE: usize = 5_000_000;
+
+/// How an OpenSSH container is set up. It has two users:
+///
+/// - `user`, with a home holding `files/report.csv` (`OPENSSH_REPORT`) and
+///   `files/large.bin` (`OPENSSH_LARGE_FILE` bytes of `seal\n` repeated), who logs in
+///   with `password` or any of `authorized_keys`, and may write;
+/// - `reader`, who logs in with `reader_keys`, gets SFTP only, read-only
+///   (`internal-sftp -R`) and inside a chroot holding `files/report.csv`: what the
+///   server's configuration does to limit a credential, which seal does not.
+pub struct OpensshSetup<'a> {
+    /// The Ed25519 host key, in OpenSSH's format.
+    pub host_ed25519: &'a str,
+    /// The RSA host key, in OpenSSH's format.
+    pub host_rsa: &'a str,
+    /// The user with a home.
+    pub user: &'a str,
+    /// That user's password.
+    pub password: &'a str,
+    /// That user's `authorized_keys`.
+    pub authorized_keys: &'a str,
+    /// The read-only user.
+    pub reader: &'a str,
+    /// That user's `authorized_keys`.
+    pub reader_keys: &'a str,
+}
+
+/// What `files/report.csv` holds.
+pub const OPENSSH_REPORT: &str = "id,total\n1,42\n";
+
+const OPENSSH_START: &str = r#"set -e
+mkdir -p /etc/seal/keys
+printf '%s\n' "$HOST_ED25519" > /etc/seal/host_ed25519
+printf '%s\n' "$HOST_RSA" > /etc/seal/host_rsa
+chmod 600 /etc/seal/host_ed25519 /etc/seal/host_rsa
+adduser -D -s /bin/sh "$SSH_USER"
+echo "$SSH_USER:$SSH_PASSWORD" | chpasswd
+mkdir -p "/home/$SSH_USER/files"
+printf "$REPORT" > "/home/$SSH_USER/files/report.csv"
+yes seal | head -c "$LARGE" > "/home/$SSH_USER/files/large.bin"
+chown -R "$SSH_USER:$SSH_USER" "/home/$SSH_USER"
+printf '%s\n' "$AUTHORIZED_KEYS" > "/etc/seal/keys/$SSH_USER"
+adduser -D -s /bin/false "$SSH_READER"
+# A random password unlocks the account for key logins; nobody knows it.
+echo "$SSH_READER:$(head -c 24 /dev/urandom | base64)" | chpasswd
+mkdir -p /srv/reader/files
+printf "$REPORT" > /srv/reader/files/report.csv
+printf '%s\n' "$READER_KEYS" > "/etc/seal/keys/$SSH_READER"
+chmod 644 /etc/seal/keys/*
+cat > /etc/seal/sshd_config <<CONF
+Port 2222
+HostKey /etc/seal/host_ed25519
+HostKey /etc/seal/host_rsa
+AuthorizedKeysFile /etc/seal/keys/%u
+PubkeyAuthentication yes
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+UsePAM yes
+Subsystem sftp internal-sftp
+Match User $SSH_READER
+  ChrootDirectory /srv/reader
+  ForceCommand internal-sftp -R
+  AllowTcpForwarding no
+  PasswordAuthentication no
+CONF
+exec /usr/sbin/sshd.pam -D -e -f /etc/seal/sshd_config
+"#;
+
+/// OpenSSH on port 2222, set up as `setup` says. Ready once it sends its version.
+pub async fn openssh(setup: &OpensshSetup<'_>) -> Option<Container> {
+    let large = OPENSSH_LARGE_FILE.to_string();
+    // The image's entrypoint is s6's init, which would start an sshd of its own.
+    let container = Container::start_entrypoint(
+        OPENSSH_IMAGE,
+        "sh",
+        &[2222],
+        &[
+            ("HOST_ED25519", setup.host_ed25519),
+            ("HOST_RSA", setup.host_rsa),
+            ("SSH_USER", setup.user),
+            ("SSH_PASSWORD", setup.password),
+            ("AUTHORIZED_KEYS", setup.authorized_keys),
+            ("SSH_READER", setup.reader),
+            ("READER_KEYS", setup.reader_keys),
+            ("REPORT", OPENSSH_REPORT),
+            ("LARGE", &large),
+        ],
+        &["-c", OPENSSH_START],
+    )?;
+    let port = container.port(2222)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while tokio::time::Instant::now() < deadline {
+        if sends_ssh_version(port).await {
+            return Some(container);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    None
+}
+
+async fn sends_ssh_version(port: u16) -> bool {
+    use tokio::io::AsyncReadExt;
+    let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+        return false;
+    };
+    let mut version = [0; 8];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut version)).await,
+        Ok(Ok(_))
+    ) && &version == b"SSH-2.0-"
 }
