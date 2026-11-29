@@ -148,9 +148,8 @@ it against the server's own copy, such as `ssh-keygen -lf
 
 What a session can do once logged in, such as SFTP only, read-only, or within a
 directory, is for the server's configuration of the user, as a Postgres role's
-privileges are for the database. seal's service and `seal-client` do not offer SSH
-sessions yet, so a value sealed under an SSH policy is refused wherever it is presented
-to them.
+privileges are for the database. [`ssh.md`](ssh.md) has how an application uses a
+session, and an example of such a configuration for OpenSSH.
 
 ## Injections
 

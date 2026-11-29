@@ -50,7 +50,7 @@ One implementation behind one client interface (`seal-client`), chosen by config
   systemd unit, example configurations and the container image `ghcr.io/runtarahq/seal`
 - **Integrate an application**: [`docs/integrating.md`](docs/integrating.md), then
   [`policy`](docs/policy.md), [`oauth`](docs/oauth.md), [`signing`](docs/signing.md),
-  [`postgres`](docs/postgres.md)
+  [`postgres`](docs/postgres.md), [`ssh`](docs/ssh.md)
 - **Check the claims**: [`threat model`](docs/threat-model.md),
   [`acceptance`](docs/acceptance.md), [`reviews`](docs/reviews)
 - **Internals**: [`format`](docs/format.md), [`protocol`](docs/protocol.md),

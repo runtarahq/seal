@@ -165,3 +165,21 @@ would send them to a server, and seal's are the server side. seal logs in, then 
 A failure during the login reaches the caller as a Postgres `ErrorResponse` in the data;
 seal then ends the stream with a `Trailer` naming the code. A cancel is a session of its
 own whose only bytes are a `CancelRequest`.
+
+## `ConnectSsh`
+
+An SSH session ([`ssh.md`](ssh.md)). The first message is a `ConnectSshHead`: the
+keyset, item, sealed and plain fields, `items` for shared values, the server's host and
+port as in `ConnectHead`, and the `channel` to open, which is `SSH_CHANNEL_SFTP`. It
+needs the `connect` operation, and is audited as `connect`.
+
+seal answers only once the channel is open: it has checked the caller, opened the
+values and checked the policy, connected, seen the server prove a pinned host key,
+logged in and been granted the channel. Any refusal or failure up to then is a status,
+with no messages, such as `SSH_HOST_KEY` or `SSH_AUTH_FAILED`: what the channel carries,
+such as SFTP, has no way to report seal's errors.
+
+After that, the caller's `data` messages are what it sends on the channel, and seal's
+are what the server sends. The caller ends its side by ending its stream. A failure
+after the channel opened, such as the idle timeout, ends the stream with a `Trailer`
+naming the code.

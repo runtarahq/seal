@@ -51,6 +51,7 @@ seal-testkit = { path = "../seal-testkit" }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+russh-sftp = "4"
 
 [lints]
 workspace = true

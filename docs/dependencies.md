@@ -86,6 +86,8 @@ image is built with it. With it the binary's tree has about 50 more crates.
 | `trybuild` | Compile-fail tests: opening code is absent from the sealing build |
 | `aws-sigv4`, `aws-credential-types` | Cross-checking seal's SigV4 against the AWS SDK's |
 | `tokio-postgres` | The client in Postgres tests |
+| `russh-sftp` | The SFTP client in SSH tests, over the stream `connect_ssh` returns |
+| `russh`, in `seal-testkit` | The SSH server in tests |
 | `futures-core` | Test bodies |
 | `libfuzzer-sys` | Fuzz targets, in their own workspace |
 

@@ -22,7 +22,7 @@ GitHub Security Advisories.
 - `rpc ConnectSsh` in `seal.v1` and `SealClient::connect_ssh`, which returns the SFTP
   channel as a stream for an SFTP client such as `russh-sftp`'s, once seal has checked
   the host key and logged in: a refusal is an error with its code, not a stream that
-  closes. It needs the `connect` operation.
+  closes. It needs the `connect` operation. See [`docs/ssh.md`](docs/ssh.md).
 
 ### Changed
 
