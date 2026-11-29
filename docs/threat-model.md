@@ -40,7 +40,7 @@ working afterwards.
 | Caller that may destroy keysets | Make every value of the keysets it may use unreadable, for good | Read a value, or touch a keyset it may not use |
 | Provider | Receive the credentials sealed for it | Receive another destination's credentials |
 | Database server | Receive a SCRAM proof or, where the rule allows, an MD5 hash or a password | Pass as the real server: TLS verifies its name, and SCRAM its knowledge of the password |
-| SSH server | Receive a login signed with the sealed key, or the sealed password itself; send what the one channel seal opened carries | Pass as the real server, which must prove it holds a pinned host key before anything is sent; open a channel toward seal, such as a forwarded agent, X11 or a remote port forward; learn the private key |
+| SSH server | Receive a login signed with the sealed key, or the sealed password itself; send what the one channel seal opened carries, and how a command ended | Pass as the real server, which must prove it holds a pinned host key before anything is sent; open a channel toward seal, such as a forwarded agent, X11 or a remote port forward; learn the private key |
 | Network attacker | Observe and interfere with traffic | Read or redirect credentials, given correct TLS validation |
 | Attacker with a stolen backup | Read the sealed values | Open them without the private keys |
 | Root on seal's host | Everything: **out of scope** | — |
@@ -255,6 +255,14 @@ Known risks the design accepts. Each needs to stay true and documented as seal i
   database the role may connect to. Startup parameters other than the user and database pass
   through, so `options` can set what that user may set anyway. Give a sealed Postgres
   credential the privileges its sessions need, and no more.
+- **An SSH value is its user, on its server, for as long as the session lasts.** seal
+  checks where a key or password goes: the host, the port, the user and a pinned host
+  key. After the login, the caller may open SFTP or run any command, and the session
+  does whatever that user may do there. seal does not choose commands, nor read SFTP.
+  Hold the user to what it is for on the server: `ForceCommand internal-sftp` for file
+  transfer, `command="…"` in `authorized_keys` for one command, and the user's own file
+  permissions. A command is the caller's text and goes into the audit record as sent,
+  so an application that puts a secret of its own in one leaves it there.
 - **A cancel request needs no password.** Postgres cancels by process ID and cancel
   key, and seal forwards them for any caller whose values the policy allows. A caller
   can cancel only a query whose key it has, but could try guesses at the server; the

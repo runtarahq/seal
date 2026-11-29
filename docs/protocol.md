@@ -170,16 +170,25 @@ own whose only bytes are a `CancelRequest`.
 
 An SSH session ([`ssh.md`](ssh.md)). The first message is a `ConnectSshHead`: the
 keyset, item, sealed and plain fields, `items` for shared values, the server's host and
-port as in `ConnectHead`, and the `channel` to open, which is `SSH_CHANNEL_SFTP`. It
-needs the `connect` operation, and is audited as `connect`.
+port as in `ConnectHead`, the `channel` to open, `SSH_CHANNEL_SFTP` or
+`SSH_CHANNEL_EXEC`, and for a command, the `command`, at most 4096 bytes. It needs the
+`connect` operation, and is audited as `connect`.
 
 seal answers only once the channel is open: it has checked the caller, opened the
 values and checked the policy, connected, seen the server prove a pinned host key,
-logged in and been granted the channel. Any refusal or failure up to then is a status,
-with no messages, such as `SSH_HOST_KEY` or `SSH_AUTH_FAILED`: what the channel carries,
-such as SFTP, has no way to report seal's errors.
+logged in and been granted the subsystem or had the command taken. Any refusal or
+failure up to then is a status, with no messages, such as `SSH_HOST_KEY` or
+`SSH_AUTH_FAILED`: what the channel carries, such as SFTP, has no way to report seal's
+errors.
 
 After that, the caller's `data` messages are what it sends on the channel, and seal's
-are what the server sends. The caller ends its side by ending its stream. A failure
-after the channel opened, such as the idle timeout, ends the stream with a `Trailer`
-naming the code.
+`ConnectSshOut` messages are what the server sends: `data`, and for a command `stderr`
+for its error output. The caller ends its side, which for a command is the end of its
+input, by ending its stream. A command's reply ends with `exit`, its exit status or the
+name of the signal that ended it, after all its output. A failure after the channel
+opened, such as the idle timeout or the session's limit, ends the stream with a
+`Trailer` naming the code instead.
+
+A caller that resets the call before a command ends, or stops taking the reply, has
+gone away: seal sends the command `TERM`, closes the channel, and records the session
+as `cancelled`.

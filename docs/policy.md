@@ -146,10 +146,11 @@ one form, so the policy has one canonical form. `ssh-keyscan -t ed25519 sftp.exa
 it against the server's own copy, such as `ssh-keygen -lf
 /etc/ssh/ssh_host_ed25519_key.pub` on the server, before sealing it.
 
-What a session can do once logged in, such as SFTP only, read-only, or within a
-directory, is for the server's configuration of the user, as a Postgres role's
-privileges are for the database. [`ssh.md`](ssh.md) has how an application uses a
-session, and an example of such a configuration for OpenSSH.
+What a session can do once logged in, such as SFTP only, read-only, within a directory,
+or which commands it may run, is for the server's configuration of the user, as a
+Postgres role's privileges are for the database. [`ssh.md`](ssh.md) has how an
+application uses a session or runs a command, and examples of such a configuration for
+OpenSSH.
 
 ## Injections
 

@@ -23,6 +23,16 @@ GitHub Security Advisories.
   channel as a stream for an SFTP client such as `russh-sftp`'s, once seal has checked
   the host key and logged in: a refusal is an error with its code, not a stream that
   closes. It needs the `connect` operation. See [`docs/ssh.md`](docs/ssh.md).
+- SSH commands: `SealClient::ssh_exec` runs one command and returns its input and
+  output, its error output, and its exit status or signal. What the user may run is
+  for the server's configuration, such as `ForceCommand` or `command="…"` in
+  `authorized_keys`, not for seal, and a policy does not list commands. A command is
+  held to the server answering keepalives rather than to the idle timeout, and to
+  `ssh_max_session`; one the application drops is sent `TERM`. In `seal.v1`,
+  `SSH_CHANNEL_EXEC` and `command` in `ConnectSshHead`, and `ConnectSsh` replies with
+  `ConnectSshOut`, which adds `stderr` and `exit`.
+- Audit records have `command`, `exit_status` and `exit_signal`, for SSH commands, and
+  are empty otherwise.
 
 ### Changed
 

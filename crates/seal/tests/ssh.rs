@@ -1,6 +1,7 @@
-//! SFTP through seal against a real OpenSSH server, in all three modes, with
-//! `russh-sftp` as the application's client over the stream `connect_ssh` returns: the
-//! way an application downloads and uploads files with a credential it never holds.
+//! SFTP and commands through seal against a real OpenSSH server, in all three modes:
+//! `russh-sftp` as the application's client over the stream `connect_ssh` returns, the
+//! way an application downloads and uploads files with a credential it never holds,
+//! and commands with `ssh_exec`.
 //! They need Docker, so they are ignored by default; CI's container job runs them with
 //! `--ignored`.
 
@@ -14,7 +15,9 @@ use std::time::Duration;
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::StatusCode;
-use seal_client::{ErrorCode, Mode, SshChannel, SshConnectRequest};
+use seal_client::{
+    ErrorCode, Mode, SshChannel, SshConnectRequest, SshExec, SshExecRequest, SshExit,
+};
 use seal_format::{Envelope, Policy};
 use seal_testkit::containers::{self, Container, OPENSSH_LARGE_FILE, OPENSSH_REPORT, OpensshSetup};
 use serde_json::{Value, json};
@@ -75,11 +78,16 @@ struct Server {
 }
 
 async fn server() -> Server {
+    // The P-384 key may run one command only, whatever it asks for: the server's limit.
+    let forced = format!(
+        "command=\"echo forced\",no-pty {}",
+        fixture!("user_p384.pub")
+    );
     let authorized_keys = [
         fixture!("user_ed25519.pub"),
         fixture!("user_p256.pub"),
-        fixture!("user_p384.pub"),
         fixture!("user_rsa.pub"),
+        &forced,
     ]
     .concat();
     let container = containers::openssh(&OpensshSetup {
@@ -159,6 +167,7 @@ async fn records(instance: &Instance, count: usize) -> Vec<Value> {
 
 mode_matrix_docker! {
     sftp_through_seal => |mode: Mode| async move { scenario(mode).await };
+    commands_through_seal => |mode: Mode| async move { commands(mode).await };
 }
 
 async fn scenario(mode: Mode) {
@@ -217,8 +226,8 @@ async fn scenario(mode: Mode) {
     );
     session.close().await.unwrap();
 
-    // ECDSA keys and a password.
-    for secret in [fixture!("user_p256"), fixture!("user_p384")] {
+    // An ECDSA key and a password.
+    for secret in [fixture!("user_p256")] {
         let key = setup
             .seal(
                 "key",
@@ -309,4 +318,153 @@ async fn scenario(mode: Mode) {
         .err()
         .unwrap();
     assert_eq!(error.code, ErrorCode::SshAuthFailed);
+}
+
+impl Server {
+    fn exec(&self, value: &Envelope, command: &str) -> SshExecRequest {
+        SshExecRequest {
+            keyset: keyset(),
+            item: item(),
+            sealed: BTreeMap::from([(field("key"), value.clone().into())]),
+            plain: BTreeMap::new(),
+            host: HOST.to_owned(),
+            port: self.port,
+            command: command.to_owned(),
+        }
+    }
+}
+
+/// Runs a command with no input, and returns its output, error output and exit.
+async fn run(instance: &Instance, request: SshExecRequest) -> (String, String, SshExit) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let SshExec {
+        mut stdout,
+        mut stderr,
+        exit,
+    } = instance.client.ssh_exec(request).await.unwrap();
+    stdout.shutdown().await.unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (read_out, read_err) =
+        tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+    read_out.unwrap();
+    read_err.unwrap();
+    (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+        exit.await.unwrap(),
+    )
+}
+
+async fn commands(mode: Mode) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = server().await;
+    // A command is held to the server answering keepalives, not to bytes moving: one
+    // quiet for longer than this idle timeout still finishes.
+    let options = Options {
+        limits: "idle_timeout = \"1s\"\nfirst_byte_timeout = \"10s\"\n".to_owned(),
+        ..Options::default()
+    };
+    let instance = start(mode, options, &[]).await;
+    let setup = &instance.setup;
+    let ed25519_host = fixture!("host_ed25519.pub");
+    let key = setup
+        .seal(
+            "key",
+            fixture!("user_ed25519").as_bytes(),
+            &server.policy(USER, &[ed25519_host], json!({ "ssh_key": {} })),
+        )
+        .await;
+
+    assert_eq!(
+        run(
+            &instance,
+            server.exec(&key, "echo out; echo err >&2; exit 3")
+        )
+        .await,
+        ("out\n".to_owned(), "err\n".to_owned(), SshExit::Status(3))
+    );
+    assert_eq!(
+        run(&instance, server.exec(&key, "kill -9 $$")).await.2,
+        SshExit::Signal("KILL".to_owned())
+    );
+    assert_eq!(
+        run(&instance, server.exec(&key, "sleep 3; echo done")).await,
+        ("done\n".to_owned(), String::new(), SshExit::Status(0))
+    );
+    let (out, _, exit) = run(&instance, server.exec(&key, "head -c 20000000 /dev/zero")).await;
+    assert_eq!((out.len(), exit), (20_000_000, SshExit::Status(0)));
+    let (out, _, _) = run(&instance, server.exec(&key, "cat files/report.csv")).await;
+    assert_eq!(out, OPENSSH_REPORT);
+
+    // Input to its end.
+    let SshExec { stdout, exit, .. } = instance
+        .client
+        .ssh_exec(server.exec(&key, "wc -c"))
+        .await
+        .unwrap();
+    let (mut reader, mut writer) = tokio::io::split(stdout);
+    writer.write_all(&vec![1_u8; 2_000_000]).await.unwrap();
+    writer.shutdown().await.unwrap();
+    let mut counted = String::new();
+    reader.read_to_string(&mut counted).await.unwrap();
+    assert_eq!(counted.trim(), "2000000");
+    assert_eq!(exit.await.unwrap(), SshExit::Status(0));
+
+    // A command the application drops is stopped, and recorded so.
+    let exec = instance
+        .client
+        .ssh_exec(server.exec(&key, "sleep 30"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(exec);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let cancelled = instance
+            .setup
+            .audit_records()
+            .iter()
+            .any(|record| record["command"] == "sleep 30" && record["outcome"] == "cancelled");
+        if cancelled {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no cancelled record"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let records: Vec<Value> = instance
+        .setup
+        .audit_records()
+        .into_iter()
+        .filter(|record| record["method"] == "exec" && record["outcome"] == "ok")
+        .collect();
+    assert_eq!(records[0]["command"], "echo out; echo err >&2; exit 3");
+    assert_eq!(records[0]["exit_status"], 3);
+    assert_eq!(records[1]["exit_signal"], "KILL");
+
+    // What the user may run is the server's to say. A key pinned to one command runs
+    // that one, whatever is asked for.
+    let forced = setup
+        .seal(
+            "key",
+            fixture!("user_p384").as_bytes(),
+            &server.policy(USER, &[ed25519_host], json!({ "ssh_key": {} })),
+        )
+        .await;
+    assert_eq!(
+        run(&instance, server.exec(&forced, "cat /etc/passwd")).await,
+        ("forced\n".to_owned(), String::new(), SshExit::Status(0))
+    );
+    // A user held to SFTP gets SFTP, not the command.
+    let reader_key = setup
+        .seal(
+            "key",
+            fixture!("user_ed25519").as_bytes(),
+            &server.policy(READER, &[ed25519_host], json!({ "ssh_key": {} })),
+        )
+        .await;
+    let (out, _, _) = run(&instance, server.exec(&reader_key, "echo ran")).await;
+    assert!(!out.contains("ran"), "{out:?}");
 }
