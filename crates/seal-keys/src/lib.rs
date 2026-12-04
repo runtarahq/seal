@@ -169,7 +169,7 @@ impl Keys for StaticKeys {
     async fn current_public_key(&self, keyset: &KeysetId) -> Result<(KeyId, PublicKey), KeyError> {
         let keys = self.keysets.get(keyset).ok_or(KeyError::UnknownKeyset)?;
         keys.last()
-            .map(|(id, _, public)| (id.clone(), *public))
+            .map(|(id, _, public)| (id.clone(), public.clone()))
             .ok_or(KeyError::UnknownKeyset)
     }
 }

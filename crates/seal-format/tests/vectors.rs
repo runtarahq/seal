@@ -9,6 +9,7 @@ mod support;
 use std::fs;
 use std::path::PathBuf;
 
+use seal_format::envelope::VERSION;
 use seal_format::id::KeyId;
 use seal_format::seal::associated_data;
 use seal_format::{
@@ -96,7 +97,7 @@ fn every_committed_envelope_opens_to_its_secret_and_policy() {
         );
         let kid = KeyId::new(string(case, "kid")).unwrap();
         assert_eq!(
-            associated_data(1, &kid, binding).unwrap(),
+            associated_data(VERSION, &kid, binding).unwrap(),
             unhex(string(case, "aad_hex"))
         );
     }

@@ -27,10 +27,11 @@ fn rule(provider: &MockProvider, service: &str) -> Value {
 
 /// The signature over a string to sign written out by the test.
 fn expected(to_sign: &str) -> String {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &STANDARD.decode(KEY).unwrap());
+    let key =
+        aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &STANDARD.decode(KEY).unwrap());
     format!(
         "SharedKey acct:{}",
-        STANDARD.encode(ring::hmac::sign(&key, to_sign.as_bytes()))
+        STANDARD.encode(aws_lc_rs::hmac::sign(&key, to_sign.as_bytes()))
     )
 }
 

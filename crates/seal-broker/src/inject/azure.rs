@@ -7,11 +7,11 @@
 //! A shared access signature is a credential the caller can copy, so one is made only
 //! for a rule that allows it, for one blob, within the lifetime the rule gives.
 
+use aws_lc_rs::hmac;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use percent_encoding::percent_decode_str;
-use ring::hmac;
 use seal_format::policy::AzureService;
 use zeroize::Zeroizing;
 

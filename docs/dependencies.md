@@ -12,14 +12,14 @@ dependencies are listed separately.
 
 | Crate | For | Used in | Notes |
 |---|---|---|---|
-| `hpke` (`=0.15.1`) | Sealing and opening (RFC 9180: X25519, HKDF-SHA256, AES-256-GCM) | `seal-format` | Pinned exactly: the format depends on its output. RustCrypto, audited. Wipes its X25519 keys |
-| `ring` | Key wrapping (AES-256-GCM), HMAC and SHA-256 for SigV4 (toward providers) and Azure, JWT signatures, TLS's crypto provider | `seal-keys`, `seal-broker`, `seal` | One crypto library for everything but HPKE. Its keys are not wiped from outside |
-| `rustls`, `tokio-rustls` | TLS toward providers, Postgres, a KMS and a bucket of keys, and mTLS from callers | `seal-keys`, `seal-broker`, `seal-client`, `seal` | `ring` provider only; no `aws-lc-rs`, so no C build |
+| `hpke` (`=0.15.1`) | Sealing and opening (RFC 9180 + PQ: X-Wing `ML-KEM-768` + `X25519`, HKDF-SHA256, AES-256-GCM) | `seal-format` | Pinned exactly: the format depends on its output. Pure Rust, builds for WebAssembly. Wipes its X-Wing private key seeds on drop |
+| `aws-lc-rs` | Key wrapping (AES-256-GCM), HMAC and SHA-256 for SigV4 (toward providers) and Azure, JWT signatures, TLS's crypto provider | `seal-keys`, `seal-broker`, `seal` | One crypto library for everything but HPKE, including hybrid post-quantum TLS key exchange (`X25519MLKEM768`). Its keys are not wiped from outside |
+| `rustls`, `tokio-rustls` | TLS toward providers, Postgres, a KMS and a bucket of keys, and mTLS from callers | `seal-keys`, `seal-broker`, `seal-client`, `seal` | `aws-lc-rs` provider with `prefer-post-quantum` (`X25519MLKEM768` preferred on TLS 1.3) |
 | `webpki-roots` | The public roots providers and a KMS are verified against | `seal-broker`, `seal-keys` | Mozilla's set, compiled in; operators add more |
 | `postgres-protocol` | SCRAM-SHA-256(-PLUS) and the MD5 hash for Postgres logins | `seal-broker` | From the `rust-postgres` project; its SCRAM state is not wiped (threat model) |
-| `russh` | The SSH client: key exchange, the transport's encryption, checking the server's host key, the login, and channels | `seal-broker` | `ring` for its crypto, so no `aws-lc-rs` and no C build, and no compression. Brings `ssh-key`, at a release candidate (`0.7.0-rc`), for reading and writing keys. Its `rsa` feature is on only so that it can check an RSA host key's signature, which uses the public key alone: seal signs with a user's key itself, with `ring`, and never hands russh a private key. The `rsa` crate's signing is not constant-time (RUSTSEC-2023-0071) and is not used. Under it, `russh-util` depends on `chrono` only for wasm32, which `seal-broker` is never built for: that one advisory is ignored in `deny.toml` |
-| `crypto-bigint` | d mod (p − 1) and d mod (q − 1) for an RSA key in OpenSSH's format, which leaves them out and `ring` needs them | `seal-broker` | RustCrypto, constant-time, and already in the tree under `russh` |
-| `sha2` | The digest an intake policy names a policy by | `seal-format` | RustCrypto, and already there under `hpke`. Not `ring`, which `seal-format` does not have: it builds for WebAssembly |
+| `russh` | The SSH client: key exchange, the transport's encryption, checking the server's host key, the login, and channels | `seal-broker` | `aws-lc-rs` for its crypto and no compression. Brings `ssh-key`, at a release candidate (`0.7.0-rc`), for reading and writing keys. Its `rsa` feature is on only so that it can check an RSA host key's signature, which uses the public key alone: seal signs with a user's key itself, with `aws-lc-rs`, and never hands russh a private key. The `rsa` crate's signing is not constant-time (RUSTSEC-2023-0071) and is not used. Under it, `russh-util` depends on `chrono` only for wasm32, which `seal-broker` is never built for: that one advisory is ignored in `deny.toml` |
+| `crypto-bigint` | d mod (p − 1) and d mod (q − 1) for an RSA key in OpenSSH's format, which leaves them out and `aws-lc-rs` needs them | `seal-broker` | RustCrypto, constant-time, and already in the tree under `russh` |
+| `sha2` | The digest an intake policy names a policy by | `seal-format` | RustCrypto, and already there under `hpke`. Not `aws-lc-rs`, which `seal-format` does not have: it builds for WebAssembly |
 | `zeroize` | Wiping buffers that hold secrets | all but `seal-proto` | |
 | `getrandom` | Randomness for sealing, in the WASM build too | `seal-format` | |
 | `x509-parser` | Reading a caller certificate's subject, to name the caller | `seal` | Parses only certificates that rustls has already verified |
@@ -34,7 +34,7 @@ image is built with it. With it the binary's tree has about 50 more crates.
 | `aws-sdk-kms` | `Encrypt` and `Decrypt` with the wrapping key in AWS KMS | Sees each private key it wraps or unwraps, in buffers it does not wipe |
 | `aws-config` | Finding seal's AWS credentials: the environment, the shared files, a web identity token, the container endpoint, instance metadata. Brings `aws-sdk-sts`, and `aws-sdk-sso` and `aws-sdk-ssooidc` for profiles that sign in with SSO | Its logging is off by default, since it logs whole responses |
 | `aws-credential-types` | Handing the SDK the credentials seal reads from its own file | |
-| `aws-smithy-http-client` | The SDK's HTTP client, on the `hyper` and `rustls` seal already has | `ring` only, so still no `aws-lc-rs` and no C build |
+| `aws-smithy-http-client` | The SDK's HTTP client, on the `hyper` and `rustls` seal already has | `aws-lc-rs` with `prefer-post-quantum` (`X25519MLKEM768`) |
 | `webpki-root-certs` | The public roots as certificates, the form that client takes | The same Mozilla set as `webpki-roots`. The host's certificate store is not used |
 
 ## Formats and parsing
@@ -93,12 +93,14 @@ image is built with it. With it the binary's tree has about 50 more crates.
 
 ## Left out on purpose
 
-- **`jsonwebtoken`:** it needs `aws-lc-rs`, a C build, or RustCrypto's `rsa`, which has
-  an unfixed timing advisory (RUSTSEC-2023-0071). `ring` signs all three algorithms.
+- **`jsonwebtoken`:** `aws-lc-rs` signs all three algorithms directly, keeping the signing
+  code small and under our control.
 - **`aws-sigv4` at run time, and an Azure SDK:** seal signs itself, so it controls
   exactly what is signed and refused.
 - **The AWS and OVHcloud SDKs:** a KMS wrapper is two JSON requests, sent with the HTTP
   and TLS stacks seal already has.
 - **`testcontainers`:** a helper runs the `docker` command instead.
-- **`aes-gcm`:** `ring` already provides it.
+- **`aes-gcm`:** `aws-lc-rs` already provides it for key wrapping.
+- **`ring`:** replaced by `aws-lc-rs` so TLS negotiates hybrid post-quantum key exchange
+  (`X25519MLKEM768`) without linking two C/assembly crypto libraries.
 - **OpenSSL:** none anywhere in the tree.

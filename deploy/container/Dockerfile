@@ -8,7 +8,7 @@
 #     -v /etc/seal:/etc/seal:ro -v seal-keys:/var/lib/seal/keys -p 7443:7443 seal
 
 # Alpine's own target is musl, so the binary links statically with no cross-compiler.
-# The C compiler is for `ring`, the one dependency that is not Rust.
+# The C compiler is for `aws-lc-sys`, the one dependency that is not Rust.
 # Named by digest, so that the compiler that builds seal is the one this file was
 # written against: a tag can be pushed again. The digest is of the index for every
 # architecture, from `docker buildx imagetools inspect rust:1.99.1-alpine`.

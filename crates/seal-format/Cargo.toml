@@ -23,7 +23,7 @@ wasm = ["dep:getrandom", "dep:wasm-bindgen", "getrandom/wasm_js"]
 [dependencies]
 base64 = "0.23"
 getrandom = { version = "0.4", optional = true }
-hpke = { version = "=0.15.1", default-features = false, features = ["aes", "alloc", "getrandom", "x25519"] }
+hpke = { version = "=0.15.1", default-features = false, features = ["aes", "alloc", "getrandom", "mlkem", "x25519"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11", default-features = false }

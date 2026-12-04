@@ -140,7 +140,7 @@ impl Generation {
         self.keys
             .iter()
             .max_by(|(a_kid, a), (b_kid, b)| a.created.cmp(&b.created).then(a_kid.cmp(b_kid)))
-            .map(|(kid, key)| (kid.clone(), key.public))
+            .map(|(kid, key)| (kid.clone(), key.public.clone()))
     }
 }
 
@@ -306,7 +306,7 @@ impl Keyring {
             .iter()
             .map(|(kid, key)| PublicKeyInfo {
                 kid: kid.clone(),
-                public: key.public,
+                public: key.public.clone(),
                 created: key.created,
             })
             .collect();
@@ -325,7 +325,7 @@ impl Keyring {
             .map_or(0, |elapsed| elapsed.as_secs())
             .max(not_before);
         let mut random = [0_u8; 4];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut random)
             .map_err(|_| KeyError::Unavailable)?;
         let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let kid = KeyId::new(format!("k-{created}-{suffix}"))
@@ -514,7 +514,7 @@ impl Inner {
                         key.kid.clone(),
                         Unwrapped {
                             key: Arc::clone(&old.key),
-                            public: old.public,
+                            public: old.public.clone(),
                             created: old.created,
                             fingerprint,
                             unwrapped_at: old.unwrapped_at,
@@ -678,7 +678,7 @@ impl Inner {
                                 kid.clone(),
                                 Unwrapped {
                                     key: Arc::clone(&key.key),
-                                    public: key.public,
+                                    public: key.public.clone(),
                                     created: key.created,
                                     fingerprint: key.fingerprint.clone(),
                                     unwrapped_at: key.unwrapped_at,

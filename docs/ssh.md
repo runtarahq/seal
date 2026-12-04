@@ -118,7 +118,7 @@ the pinned one.
 
 `ssh_key` takes Ed25519, ECDSA on P-256 or P-384, or RSA of 2048 to 4096 bits, with no
 passphrase. It may be in OpenSSH's format, as `ssh-keygen` writes it, or in PEM, as
-PKCS #8 or, for RSA, PKCS #1. seal signs the login itself, with `ring`, and the server
+PKCS #8 or, for RSA, PKCS #1. seal signs the login itself, with `aws-lc-rs`, and the server
 never sees the key. An RSA key signs with SHA-512 or SHA-256, never SHA-1. A key that
 cannot be used is refused before seal connects. ECDSA keys are best given in OpenSSH's
 format: some tools write PKCS #8 ECDSA keys with the curve's parameters in full, which

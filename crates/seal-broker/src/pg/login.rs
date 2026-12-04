@@ -5,9 +5,9 @@
 //! rule allows them, and always over TLS. A client certificate may log in alone. Any
 //! other method fails, and a server's error passes on only as its SQLSTATE.
 
+use aws_lc_rs::digest;
 use postgres_protocol::authentication::md5_hash;
 use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
-use ring::digest;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 

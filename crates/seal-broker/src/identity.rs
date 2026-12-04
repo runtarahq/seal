@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, Weak};
 
-use ring::hmac;
+use aws_lc_rs::hmac;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use seal_format::FieldName;

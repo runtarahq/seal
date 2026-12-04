@@ -89,7 +89,7 @@ working afterwards.
 | Caller's request to the policy | The matcher, a pure function over untrusted policies; strict URL parsing; refused headers | `crates/seal-broker/src/matcher/tests.rs` (with property tests), `url_match` and other fuzz targets, `caller_set_amz_headers_are_refused_before_dns` |
 | seal to provider | Address checks after DNS on every address; TLS; no redirects | `acceptance_a_private_address_is_refused_after_dns_with_no_connection`, `acceptance_redirects_are_returned_not_followed` |
 | seal to a Postgres server | TLS before sending; SCRAM with the server's signature, and channel binding when the server offers it; no login without the password being asked for | `the_server_must_offer_tls_and_prove_its_name`, `a_server_that_cannot_prove_it_knows_the_password_is_refused`, `a_server_that_never_asks_for_the_password_is_refused`, Postgres 14–18 in containers |
-| seal to an SSH server | The pinned host keys, checked before any credential is sent, with only their algorithms offered; a fixed set of key exchanges, host key algorithms and authenticated ciphers, with no SHA-1 and no compression, and ChaCha20-Poly1305 only with strict key exchange (Terrapin); signing with `ring` in seal, so russh never holds the key; every channel the server opens refused | `crates/seal-broker/tests/ssh.rs`: `a_server_without_a_pinned_host_key_hears_no_login`, `a_server_with_only_another_kind_of_host_key_is_refused`, `chacha20_without_strict_key_exchange_ends_before_the_login`, `channels_the_server_opens_toward_seal_are_refused`; against OpenSSH, `crates/seal/tests/ssh.rs` |
+| seal to an SSH server | The pinned host keys, checked before any credential is sent, with only their algorithms offered; a fixed set of key exchanges, host key algorithms and authenticated ciphers, with no SHA-1 and no compression, and ChaCha20-Poly1305 only with strict key exchange (Terrapin); signing with `aws-lc-rs` in seal, so russh never holds the key; every channel the server opens refused | `crates/seal-broker/tests/ssh.rs`: `a_server_without_a_pinned_host_key_hears_no_login`, `a_server_with_only_another_kind_of_host_key_is_refused`, `chacha20_without_strict_key_exchange_ends_before_the_login`, `channels_the_server_opens_toward_seal_are_refused`; against OpenSSH, `crates/seal/tests/ssh.rs` |
 | Provider's response to the caller | Response sealing of declared fields, refusing what it cannot parse for certain | `response_seal_*` fuzz targets, `xml_that_could_hide_a_token_is_refused` |
 | Everything seal writes or returns | No secret in logs, audit, metrics, errors or response heads | The canary scan after every test |
 
@@ -289,7 +289,7 @@ Known risks the design accepts. Each needs to stay true and documented as seal i
 
 - **Third-party copies.** Dependencies copy values seal cannot zeroize: `hyper` header
   values and write buffers, `bytes::Bytes` (a private key on its way to or from a KMS
-  passes through both, and through `serde_json`'s reading of the KMS's answer, or with AWS KMS through the AWS SDK, which wipes none of its buffers), `ring`'s key pairs and HMAC keys,
+  passes through both, and through `serde_json`'s reading of the KMS's answer, or with AWS KMS through the AWS SDK, which wipes none of its buffers), `aws-lc-rs`'s key pairs and HMAC keys,
   `serde_json`'s reading of a field of a response being sealed, or of the claims a policy
   names in a JWT's payload. Headers are marked sensitive, and
   plaintext may remain in freed memory until it is reused. This matters to someone
@@ -309,7 +309,7 @@ Known risks the design accepts. Each needs to stay true and documented as seal i
   the idle timeout. `postgres-protocol`'s SCRAM also keeps copies derived from the
   password, which seal cannot wipe.
 - **An SSH key or password** stays in seal's memory from when the session opens until
-  its login ends. A key is read into `ring`'s key pair, which signs the login in seal;
+  its login ends. A key is read into `aws-lc-rs`'s key pair, which signs the login in seal;
   russh is never handed it. Reading an OpenSSH or PEM key goes through `ssh-key`'s and
   `rustls-pki-types`' decoders, whose working buffers seal cannot wipe. For an RSA key
   in OpenSSH's format, d mod (p − 1) and d mod (q − 1) are computed in constant time,
@@ -324,7 +324,7 @@ Known risks the design accepts. Each needs to stay true and documented as seal i
   when the upload ends.
 - **Swap.** If memory locking is unavailable or off, key pages can reach swap. Where
   it matters, require locking, and disable or encrypt swap.
-- **The wrapping key in memory.** A `FileKeyWrap` holds its AES key in `ring`'s key type
+- **The wrapping key in memory.** A `FileKeyWrap` holds its AES key in `aws-lc-rs`'s key type
   for the life of the process, which seal cannot wipe.
 - **Peer credentials name a uid, not a program.** On a shared host, any process running as
   the application's uid can call seal as the application. Give the application its own

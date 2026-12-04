@@ -172,7 +172,7 @@ impl MockProvider {
         client_ca: Option<&CertificateDer<'static>>,
     ) -> Self {
         let server = pki.server(names);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .unwrap_or_else(|_| unreachable!("protocol versions"));

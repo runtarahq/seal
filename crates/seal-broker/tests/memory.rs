@@ -280,7 +280,7 @@ fn rustfs_policy(port: u16, payload: &[&str]) -> seal_format::Policy {
 }
 
 fn zeros_sha256(length: u64) -> String {
-    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut context = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     let mut left = length;
     while left > 0 {
         let size = left.min(CHUNK as u64);

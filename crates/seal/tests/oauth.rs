@@ -165,8 +165,8 @@ impl Flow {
 
 fn pkce() -> (String, String) {
     let verifier = format!("verifier-{}", "x".repeat(43));
-    let challenge = URL_SAFE_NO_PAD.encode(ring::digest::digest(
-        &ring::digest::SHA256,
+    let challenge = URL_SAFE_NO_PAD.encode(aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
         verifier.as_bytes(),
     ));
     (verifier, challenge)

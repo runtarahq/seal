@@ -515,7 +515,7 @@ impl PgSession {
                 name.clone_from(server_name);
             }
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .map_err(|_| BrokerError::new(ErrorCode::Internal, "could not configure TLS"))?;

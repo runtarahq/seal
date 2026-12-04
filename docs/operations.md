@@ -210,7 +210,7 @@ budget. If memory cannot be locked, disable or encrypt swap.
 
 ## Keys
 
-Each keyset is an X25519 key pair, plus retired ones. Private keys are held only in
+Each keyset is an X-Wing (`ML-KEM-768` + `X25519`) key pair, plus retired ones. Private keys are held only in
 memory, and wrapped everywhere else.
 
 ```sh

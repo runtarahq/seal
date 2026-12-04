@@ -9,5 +9,5 @@ note: found an item that was configured out
   |
   | #[cfg(feature = "test-vectors")]
   |       ------------------------ the item is gated behind the `test-vectors` feature
-  | pub use deterministic::seal_with_ephemeral_ikm;
-  |                        ^^^^^^^^^^^^^^^^^^^^^^^
+  | pub use deterministic::{EPHEMERAL_RANDOMNESS_BYTES, seal_with_ephemeral_ikm};
+  |                                                     ^^^^^^^^^^^^^^^^^^^^^^^

@@ -298,7 +298,7 @@ proptest! {
     #[test]
     fn errors_never_echo_a_marker_in_the_input(marker in "MARKER[A-Z]{8}") {
         let inputs = [
-            format!("{{\"v\":1,\"keyset\":\"{marker}/\",\"kid\":\"k\",\"enc\":\"\",\"ct\":\"\"}}"),
+            format!("{{\"v\":2,\"keyset\":\"{marker}/\",\"kid\":\"k\",\"enc\":\"\",\"ct\":\"\"}}"),
             format!("{{\"{marker}\":1}}"),
             marker.clone(),
         ];

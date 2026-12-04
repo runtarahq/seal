@@ -60,7 +60,7 @@ One implementation behind one client interface (`seal-client`), chosen by config
 
 ## Compatibility
 
-From 0.1.0: values sealed today open in every later version (envelope `v: 1`), the
+Envelope `v: 2` uses hybrid post-quantum HPKE (`X-Wing`: `ML-KEM-768` + `X25519`), the
 policy schema changes only by addition and never weakens a guarantee by default, and
 the wire protocol `seal.v1` is stable. Breaking changes go to `seal.v2`.
 

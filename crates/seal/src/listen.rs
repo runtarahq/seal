@@ -305,7 +305,7 @@ fn build_tls(files: &[PathBuf; 3]) -> Result<(rustls::ServerConfig, Vec<u8>), St
             .add(ca)
             .map_err(|_| format!("{} is not a valid CA", client_ca.display()))?;
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
             .build()
@@ -490,5 +490,53 @@ mod tests {
         }
         mode(0o640);
         build_tls(&files).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_negotiates_hybrid_post_quantum_key_exchange() {
+        let directory = tempfile::tempdir().unwrap();
+        let pki = seal_testkit::pki::TestPki::new("callers");
+        let server = pki.server(&["localhost"]);
+        let client = pki.client("app");
+        let files = ["tls.crt", "tls.key", "ca.crt"].map(|name| directory.path().join(name));
+        std::fs::write(&files[0], &server.cert_pem).unwrap();
+        std::fs::write(&files[1], &server.key_pem).unwrap();
+        std::fs::write(&files[2], &pki.ca_pem).unwrap();
+        std::fs::set_permissions(&files[1], std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (server_config, _) = build_tls(&files).unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(pki.ca_der.clone()).unwrap();
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(vec![client.cert_der.clone()], client.key_der())
+        .unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let server_task = tokio::spawn(async move {
+            let tls = acceptor.accept(server_io).await.unwrap();
+            tls.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name())
+        });
+
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let client_tls = connector.connect(name, client_io).await.unwrap();
+        let client_group = client_tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+        let server_group = server_task.await.unwrap();
+
+        assert_eq!(client_group, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(server_group, Some(rustls::NamedGroup::X25519MLKEM768));
     }
 }

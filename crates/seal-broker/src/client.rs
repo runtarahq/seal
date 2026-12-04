@@ -278,7 +278,7 @@ pub struct HttpClient {
     roots: Arc<RootCertStore>,
     pool: Arc<Pool>,
     /// Generated at start, so fingerprints mean nothing outside this process.
-    fingerprint_key: ring::hmac::Key,
+    fingerprint_key: aws_lc_rs::hmac::Key,
 }
 
 /// Limits for one request.
@@ -303,9 +303,11 @@ impl HttpClient {
     ) -> Result<Self, BrokerError> {
         let roots = Arc::new(root_store(&config)?);
         let tls = tls_connector(Arc::clone(&roots), None)?;
-        let fingerprint_key =
-            ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
-                .map_err(|_| BrokerError::new(ErrorCode::Internal, "could not generate a key"))?;
+        let fingerprint_key = aws_lc_rs::hmac::Key::generate(
+            aws_lc_rs::hmac::HMAC_SHA256,
+            &aws_lc_rs::rand::SystemRandom::new(),
+        )
+        .map_err(|_| BrokerError::new(ErrorCode::Internal, "could not generate a key"))?;
         let pool = Arc::new(Pool {
             state: Mutex::new(PoolState::default()),
             permits: Arc::new(Semaphore::new(config.max_upstream_connections)),
@@ -820,7 +822,7 @@ fn tls_connector(
     client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 ) -> Result<TlsConnector, BrokerError> {
     let failed = || BrokerError::new(ErrorCode::Internal, "could not configure TLS");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|_| failed())?

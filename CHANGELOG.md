@@ -17,7 +17,7 @@ GitHub Security Advisories.
   a sealed key or password, once the server has proved it holds a pinned host key,
   opens the `sftp` subsystem, and relays the caller's bytes to it, with an idle timeout
   and `limits.ssh_max_session` (8 hours by default). seal signs with the key itself,
-  with `ring`. A session is audited when it begins and when it ends. New error codes
+  with `aws-lc-rs`. A session is audited when it begins and when it ends. New error codes
   `SSH_HOST_KEY` and `SSH_AUTH_FAILED`.
 - `rpc ConnectSsh` in `seal.v1` and `SealClient::connect_ssh`, which returns the SFTP
   channel as a stream for an SFTP client such as `russh-sftp`'s, once seal has checked
@@ -36,6 +36,15 @@ GitHub Security Advisories.
 
 ### Changed
 
+- **Breaking (envelope format):** Sealed values now use envelope `v: 2` with hybrid
+  post-quantum HPKE (`X-Wing`: `ML-KEM-768` + `X25519`, KEM ID `0x647a`, `HKDF-SHA256`,
+  `AES-256-GCM`, `info` `seal/v2`, AAD prefix `seal/v2/aad`). Public keys are 1216 bytes,
+  encapsulated keys (`enc`) are 1120 bytes, and private key seeds remain 32 bytes. `v: 1`
+  envelopes are no longer accepted.
+- Switched TLS (`rustls`, `tokio-rustls`, `aws-smithy-http-client`), SSH (`russh`), and
+  general cryptographic operations from `ring` to `aws-lc-rs` with `prefer-post-quantum`,
+  enabling hybrid post-quantum TLS 1.3 key exchange (`X25519MLKEM768`) by default across
+  mTLS, providers, Postgres, S3 and KMS connections.
 - `"allow_replication": false` is refused on a destination that is not Postgres, as
   `true` was. It used to be accepted and dropped. Values already sealed are not
   affected: a sealed policy has always been written in its canonical form, which leaves

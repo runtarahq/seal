@@ -20,9 +20,9 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 percent-encoding = "2"
-ring = "0.17"
+aws-lc-rs = "1"
 serde = { version = "1", features = ["derive"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 seal-format = { workspace = true, features = ["open"] }
 seal-keys.workspace = true
 # `raw_value` keeps the parts of a body seal does not change as they were written. Not
@@ -30,18 +30,18 @@ seal-keys.workspace = true
 # application builds, and change how all of them read and write numbers.
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 url = "2"
 webpki-roots = "1"
 zeroize = "1"
 quick-xml = { version = "0.42", default-features = false }
 postgres-protocol = "0.6"
-# The SSH client. `ring` for its crypto, not `aws-lc-rs`, and no compression. `rsa`
-# only so that it can verify an RSA host key's signature: seal signs with a user's key
-# itself, with `ring`, and never hands russh a private key.
-russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
+# The SSH client. `aws-lc-rs` for its crypto and no compression. `rsa` only so that it
+# can verify an RSA host key's signature: seal signs with a user's key itself, with
+# `aws-lc-rs`, and never hands russh a private key.
+russh = { version = "0.65", default-features = false, features = ["aws-lc-rs", "rsa"] }
 # d mod (p - 1) and d mod (q - 1) for an RSA key in OpenSSH's format, which leaves them
-# out and `ring` needs them. Already in the tree under russh.
+# out and `aws-lc-rs` needs them. Already in the tree under russh.
 crypto-bigint = { version = "0.7", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
