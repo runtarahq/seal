@@ -3763,7 +3763,7 @@ dependencies = [
 
 [[package]]
 name = "seal"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -3804,7 +3804,7 @@ dependencies = [
 
 [[package]]
 name = "seal-broker"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "aws-credential-types",
@@ -3843,7 +3843,7 @@ dependencies = [
 
 [[package]]
 name = "seal-client"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3868,7 +3868,7 @@ dependencies = [
 
 [[package]]
 name = "seal-format"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -3886,7 +3886,7 @@ dependencies = [
 
 [[package]]
 name = "seal-keys"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3922,7 +3922,7 @@ dependencies = [
 
 [[package]]
 name = "seal-proto"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "prost",
  "protox",
@@ -3934,7 +3934,7 @@ dependencies = [
 
 [[package]]
 name = "seal-sealer"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "clap",
  "seal-format",
@@ -3945,7 +3945,7 @@ dependencies = [
 
 [[package]]
 name = "seal-testkit"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",

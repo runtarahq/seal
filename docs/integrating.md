@@ -97,7 +97,7 @@ What to hold to:
 - **Serve the WASM module of the seal you run.** An older module refuses an intake
   policy, and an older seal refuses an intake envelope. Each release has the module as
   `seal-wasm.tar.gz`, which is an npm package: install it by the URL of the release's
-  file, as `"seal-wasm": "https://github.com/runtarahq/seal/releases/download/v0.3.1/seal-wasm.tar.gz"`.
+  file, as `"seal-wasm": "https://github.com/runtarahq/seal/releases/download/v0.4.0/seal-wasm.tar.gz"`.
   `seal-wasm/web` is the module for a page to load, given the URL of
   `seal-wasm/web/seal_format_bg.wasm`, and `seal-wasm` the one for a bundler that loads
   WebAssembly itself. `scripts/package-wasm.sh` builds the same from source.
