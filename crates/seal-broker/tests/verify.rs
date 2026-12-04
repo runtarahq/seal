@@ -4,7 +4,7 @@
 
 mod support;
 
-use ring::hmac;
+use aws_lc_rs::hmac;
 use seal_broker::audit::Outcome;
 use seal_broker::body::full_body;
 use seal_broker::{ErrorCode, Limits, Presented, VerifyRequest};

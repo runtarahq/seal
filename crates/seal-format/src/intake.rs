@@ -239,7 +239,7 @@ mod tests {
 
     fn offer() -> Offer {
         Offer::for_intake(
-            PublicKey::from_bytes(&[7; 32]).unwrap(),
+            PublicKey::from_bytes(&[7; crate::seal::PUBLIC_KEY_BYTES]).unwrap(),
             KeyId::new("k3").unwrap(),
             KeysetId::new("acme").unwrap(),
             ItemId::new("c_123").unwrap(),

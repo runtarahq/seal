@@ -208,7 +208,7 @@ fn http_client(roots_pem: &str) -> Result<SharedHttpClient, KeyError> {
         .build()
         .map_err(|_| KeyError::Invalid(NAMES.ca))?;
     Ok(aws_smithy_http_client::Builder::new()
-        .tls_provider(Provider::Rustls(CryptoMode::Ring))
+        .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
         .tls_context(context)
         .build_https())
 }

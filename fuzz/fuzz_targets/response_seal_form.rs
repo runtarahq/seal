@@ -24,7 +24,7 @@ fuzz_target!(|data: &[u8]| {
             expose_claims: Vec::new(),
         }],
     };
-    let public = PublicKey::from_bytes(&[9; 32]).expect("valid");
+    let public = PublicKey::from_bytes(&[9; seal_format::seal::PUBLIC_KEY_BYTES]).expect("valid");
     let policy = builder::bearer("https://api.example.com/").expect("valid");
     let (keyset, item) = (KeysetId::new("a").expect("valid"), ItemId::new("b").expect("valid"));
     let result = seal_response_fields(&sealing, &headers, data, |field, plaintext| {

@@ -128,8 +128,8 @@ fn admit_request(
 }
 
 fn hmac_sha256(message: &[u8]) -> Vec<u8> {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, SIGNING_SECRET);
-    ring::hmac::sign(&key, message).as_ref().to_vec()
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, SIGNING_SECRET);
+    aws_lc_rs::hmac::sign(&key, message).as_ref().to_vec()
 }
 
 fn verify_request(

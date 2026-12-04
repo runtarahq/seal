@@ -30,7 +30,7 @@ left out.
 | Site | Secret | What it becomes | Verdict |
 |---|---|---|---|
 | `seal-format/src/secret.rs`, `Secret::expose` | Any opened secret | Read in a closure; `Secret` wipes on drop | The one way in |
-| `seal-format/src/seal.rs:346, 350` | A keyset's private key | `hpke`'s X25519 key | `hpke` wipes it on drop |
+| `seal-format/src/seal.rs:346, 350` | A keyset's private key | `hpke`'s X-Wing key | `hpke` (`x-wing`) wipes it on drop |
 | `seal-keys/src/wrap.rs:162` | A private key, being wrapped | A wiped buffer encrypted in place | Sound |
 | `seal/src/cli.rs:175` (`reseal`) | An opened secret | Sealed again at once, with its policy or the one the operator gave | Sound |
 | `seal-broker/src/inject.rs:157` (`Sources::part`) | A credential's other parts, a Postgres password or key | A wiped copy | Sound |
@@ -39,13 +39,13 @@ left out.
 | `inject.rs:244, 251` (`query`) | The secret | The query, then the path and query, reserved first | Fixed: reserved; the `Uri` is a dependency's copy |
 | `inject.rs:255` (`path`) | The secret | Percent-encoded into a wiped buffer of the largest size it can need, then a path of exact size; the encoded form is kept until the response head, to drop a header that repeats it | Sound; the `Uri` is a dependency's copy |
 | `inject.rs:289, 294` (`form_field`, `json_field`) | The secret | Wiped copies, then a body sized up front | Fixed: bodies sized up front |
-| `inject.rs:327` (`jwt_assertion`) | A signing key | Parsed by `ring`; the JWT in a wiped string | `ring`'s key pair is a dependency's copy |
+| `inject.rs:327` (`jwt_assertion`) | A signing key | Parsed by `aws-lc-rs`; the JWT in a wiped string | `aws-lc-rs`'s key pair is a dependency's copy |
 | `inject.rs:353` (`aws_sigv4`) | A secret access key | A wiped signing key for one day, region and service | Sound |
 | `inject.rs:375` (`azure_shared_key`) | An account key | Decoded into a wiped buffer | Sound |
 | `inject.rs:389` (`client_cert`) | A private key | `ClientCertMaterial`, then a TLS configuration | Fixed: wiped on drop; the TLS configuration's copy lasts with the identity |
 | `inject.rs:475` (`insert_sensitive`) | Header values | Marked sensitive | Sound |
 | `presign.rs:96, 134` (`presign`) | A secret access key or account key | A wiped signing key, as for a request; the URL it signs is returned to the caller, which is its purpose, and with temporary credentials holds the session token, which is no use without the key | Sound: nothing of the key is returned |
-| `broker.rs:631` (`verify`) | A signing secret | `ring`'s HMAC key, for one comparison; the code is never returned | `ring`'s HMAC key is a dependency's copy |
+| `broker.rs:631` (`verify`) | A signing secret | `aws-lc-rs`'s HMAC key, for one comparison; the code is never returned | `aws-lc-rs`'s HMAC key is a dependency's copy |
 | `inject/sigv4.rs:409` (`set`) | `Authorization`, `X-Amz-Security-Token` | Marked sensitive; the date and hash are not secrets | Sound |
 | `inject/azure.rs:276` | `Authorization` | Marked sensitive | Sound |
 | `broker/admit.rs:197` (`admit`) | An intake envelope's object, every secret of a record | Read as it was written by `intake::parse`, into one `Secret` per field; the object's own `Secret` is dropped once they are made | Sound |
@@ -60,8 +60,8 @@ connection:
 
 | Site | Secret | What it becomes | Verdict |
 |---|---|---|---|
-| `ssh/key.rs` (`UserKey::parse`) | A private key | `ring`'s key pair, read from OpenSSH's format by `ssh-key`, which wipes its private parts, or from PEM by `rustls-pki-types`; the seed of an Ed25519 key in a wiped array | `ring`'s key pair and the decoders' buffers are dependencies' copies |
-| `ssh/key.rs` (`crt_exponent`) | An RSA key's d, p and q | d mod (p − 1) and d mod (q − 1), computed with `crypto-bigint` in wiped integers, then handed to `ring` | Sound |
+| `ssh/key.rs` (`UserKey::parse`) | A private key | `aws-lc-rs`'s key pair, read from OpenSSH's format by `ssh-key`, which wipes its private parts, or from PEM by `rustls-pki-types`; the seed of an Ed25519 key in a wiped array | `aws-lc-rs`'s key pair and the decoders' buffers are dependencies' copies |
+| `ssh/key.rs` (`crt_exponent`) | An RSA key's d, p and q | d mod (p − 1) and d mod (q − 1), computed with `crypto-bigint` in wiped integers, then handed to `aws-lc-rs` | Sound |
 | `ssh/session.rs` (`KeySigner`) | The key pair | A signature over the login, appended to russh's buffer; russh never sees the key | Sound |
 | `broker.rs` (`prepare_ssh_session`) | A password | A wiped string, until the login; russh copies it into a string it does not wipe | russh's string is a dependency's copy |
 
@@ -78,7 +78,7 @@ Recorded in the [threat model](../threat-model.md#copies-seal-cannot-erase):
 
 - `http`'s `HeaderValue` and `Uri`;
 - `hyper`'s write buffers;
-- `ring`'s key pairs and HMAC keys;
+- `aws-lc-rs`'s key pairs and HMAC keys;
 - `rustls`'s client-certificate keys in a TLS configuration;
 - `serde_json`'s reading of a field of a response being sealed, or of the claims a policy
   names in a JWT's payload;

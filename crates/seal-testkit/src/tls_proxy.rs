@@ -25,7 +25,7 @@ impl TlsProxy {
     pub async fn start(upstream: u16) -> Self {
         let pki = TestPki::new("proxy CA");
         let issued = pki.server(&["localhost"]);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

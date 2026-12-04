@@ -1,17 +1,17 @@
 //! A user's private key, sealed as an `ssh_key` value, and the login signature seal makes
 //! with it.
 //!
-//! seal signs with `ring`, and russh only asks for the signature: it is never handed the
+//! seal signs with `aws-lc-rs`, and russh only asks for the signature: it is never handed the
 //! private key. An RSA key is therefore never used with the `rsa` crate, whose signing is
 //! not constant-time.
 
-use crypto_bigint::{BoxedUint, NonZero};
-use ring::rand::SystemRandom;
-use ring::rsa::{KeyPairComponents, PublicKeyComponents};
-use ring::signature::{
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::rsa::{KeyPairComponents, PublicKeyComponents};
+use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair,
     EcdsaSigningAlgorithm, Ed25519KeyPair, KeyPair, RSA_PKCS1_SHA256, RSA_PKCS1_SHA512, RsaKeyPair,
 };
+use crypto_bigint::{BoxedUint, NonZero};
 use russh::keys::ssh_key::Mpint;
 use russh::keys::ssh_key::private::{EcdsaKeypair, KeypairData, RsaKeypair};
 use russh::keys::ssh_key::public::{EcdsaPublicKey, Ed25519PublicKey, KeyData, RsaPublicKey};
@@ -115,17 +115,13 @@ impl UserKey {
                 let der = der.secret_pkcs8_der();
                 if let Ok(pair) = Ed25519KeyPair::from_pkcs8_maybe_unchecked(der) {
                     Pair::Ed25519(pair)
-                } else if let Ok(pair) = EcdsaKeyPair::from_pkcs8(
-                    &ECDSA_P256_SHA256_FIXED_SIGNING,
-                    der,
-                    &SystemRandom::new(),
-                ) {
+                } else if let Ok(pair) =
+                    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der)
+                {
                     Pair::Ecdsa(pair, "ecdsa-sha2-nistp256")
-                } else if let Ok(pair) = EcdsaKeyPair::from_pkcs8(
-                    &ECDSA_P384_SHA384_FIXED_SIGNING,
-                    der,
-                    &SystemRandom::new(),
-                ) {
+                } else if let Ok(pair) =
+                    EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, der)
+                {
                     Pair::Ecdsa(pair, "ecdsa-sha2-nistp384")
                 } else {
                     Pair::Rsa(RsaKeyPair::from_pkcs8(der).map_err(|_| {
@@ -160,7 +156,7 @@ impl UserKey {
                     .map_err(|_| invalid())?,
             ),
             Pair::Rsa(pair) => {
-                let public: PublicKeyComponents<Vec<u8>> = pair.public().into();
+                let public: PublicKeyComponents<Vec<u8>> = pair.public_key().into();
                 KeyData::Rsa(
                     RsaPublicKey::new(
                         Mpint::from_positive_bytes(&public.e),
@@ -214,7 +210,7 @@ impl UserKey {
                     Some(HashAlg::Sha256) => ("rsa-sha2-256", &RSA_PKCS1_SHA256),
                     _ => return Err(failed()),
                 };
-                let mut signature = vec![0; pair.public().modulus_len()];
+                let mut signature = vec![0; pair.public_modulus_len()];
                 pair.sign(padding, &rng, data, &mut signature)
                     .map_err(|_| failed())?;
                 (name, signature)
@@ -235,12 +231,12 @@ fn ecdsa(
     private: &[u8],
     public: &[u8],
 ) -> Result<Pair, BrokerError> {
-    EcdsaKeyPair::from_private_key_and_public_key(algorithm, private, public, &SystemRandom::new())
+    EcdsaKeyPair::from_private_key_and_public_key(algorithm, private, public)
         .map(|pair| Pair::Ecdsa(pair, name))
         .map_err(|_| refused("the SSH key is not a valid ECDSA key"))
 }
 
-/// OpenSSH keeps n, e, d, p, q and q⁻¹ mod p. `ring` also needs d mod (p − 1) and
+/// OpenSSH keeps n, e, d, p, q and q⁻¹ mod p. `aws-lc-rs` also needs d mod (p − 1) and
 /// d mod (q − 1), computed here in constant time.
 fn rsa_from_openssh(pair: &RsaKeypair) -> Result<RsaKeyPair, BrokerError> {
     fn invalid() -> BrokerError {
@@ -269,10 +265,8 @@ fn rsa_from_openssh(pair: &RsaKeypair) -> Result<RsaKeyPair, BrokerError> {
         qInv: iqmp,
     })
     .map_err(|_| invalid())?;
-    // `ring` checks the parts it is given, but takes d mod (p − 1) on trust, and only
-    // finds out when a signature fails its own check. Sign once here, so that a key whose
-    // d does not fit is refused before the server is contacted.
-    let mut signature = vec![0; pair.public().modulus_len()];
+    // Check that the CRT components produce a valid signature before the server is contacted.
+    let mut signature = vec![0; pair.public_modulus_len()];
     pair.sign(
         &RSA_PKCS1_SHA256,
         &SystemRandom::new(),

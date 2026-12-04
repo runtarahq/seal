@@ -2,10 +2,10 @@
 //! canonical request, the string to sign, the signing key and the signature.
 //!
 //! The broker signs callers' requests with these, and the S3 key source signs its own.
-//! Signed with `ring`'s HMAC-SHA-256 and SHA-256.
+//! Signed with `aws-lc-rs`'s HMAC-SHA-256 and SHA-256.
 
+use aws_lc_rs::{digest, hmac};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
-use ring::{digest, hmac};
 use zeroize::Zeroizing;
 
 /// The algorithm, in the string to sign and in `Authorization`.

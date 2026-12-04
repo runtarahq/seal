@@ -4,8 +4,8 @@
 //! compare a prefix could find a code a byte at a time. So the code is never returned,
 //! and only a code of the hash's full length can match, compared in constant time.
 
-use ring::hmac;
-use ring::rand::SystemRandom;
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::SystemRandom;
 use seal_format::policy::HmacHash;
 
 /// Whether `mac` is the HMAC of `message` under `key`.
@@ -16,7 +16,7 @@ pub fn hmac_matches(hash: HmacHash, key: &[u8], message: &[u8], mac: &[u8]) -> b
         HmacHash::Sha256 => hmac::HMAC_SHA256,
         HmacHash::Sha512 => hmac::HMAC_SHA512,
     };
-    // `ring` compares the whole code in constant time, and refuses another length.
+    // `aws-lc-rs` compares the whole code in constant time, and refuses another length.
     hmac::verify(&hmac::Key::new(algorithm, key), message, mac).is_ok()
 }
 

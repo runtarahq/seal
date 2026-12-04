@@ -17,6 +17,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_FIXED, KeyPair, RSA_PKCS1_2048_8192_SHA256, RSA_PSS_2048_8192_SHA256,
+    UnparsedPublicKey, VerificationAlgorithm,
+};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
@@ -26,10 +30,6 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use ring::signature::{
-    ECDSA_P256_SHA256_FIXED, KeyPair, RSA_PKCS1_2048_8192_SHA256, RSA_PSS_2048_8192_SHA256,
-    UnparsedPublicKey, VerificationAlgorithm,
-};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{Value, json};
@@ -59,18 +59,17 @@ impl JwtKey {
         let der =
             PrivateKeyDer::from_pem_slice(pem).unwrap_or_else(|_| panic!("a PEM private key"));
         let public = match (alg, der) {
-            ("ES256", PrivateKeyDer::Pkcs8(der)) => ring::signature::EcdsaKeyPair::from_pkcs8(
-                &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            ("ES256", PrivateKeyDer::Pkcs8(der)) => aws_lc_rs::signature::EcdsaKeyPair::from_pkcs8(
+                &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
                 der.secret_pkcs8_der(),
-                &ring::rand::SystemRandom::new(),
             )
             .map(|key| key.public_key().as_ref().to_vec()),
             (_, PrivateKeyDer::Pkcs8(der)) => {
-                ring::signature::RsaKeyPair::from_pkcs8(der.secret_pkcs8_der())
+                aws_lc_rs::signature::RsaKeyPair::from_pkcs8(der.secret_pkcs8_der())
                     .map(|key| key.public_key().as_ref().to_vec())
             }
             (_, PrivateKeyDer::Pkcs1(der)) => {
-                ring::signature::RsaKeyPair::from_der(der.secret_pkcs1_der())
+                aws_lc_rs::signature::RsaKeyPair::from_der(der.secret_pkcs1_der())
                     .map(|key| key.public_key().as_ref().to_vec())
             }
             _ => panic!("an unsupported test key"),
@@ -166,7 +165,7 @@ impl MockOAuth {
     pub async fn start() -> Self {
         let pki = TestPki::new("mock OAuth CA");
         let server = pki.server(&["localhost"]);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap_or_else(|_| unreachable!("protocol versions"))
@@ -281,7 +280,7 @@ impl MockOAuth {
 
 fn random_hex() -> String {
     let mut bytes = [0_u8; 8];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut bytes)
         .unwrap_or_else(|_| unreachable!("random bytes"));
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -517,8 +516,8 @@ fn token(
                 .get("code_verifier")
                 .map(String::as_str)
                 .unwrap_or_default();
-            let computed = URL_SAFE_NO_PAD.encode(ring::digest::digest(
-                &ring::digest::SHA256,
+            let computed = URL_SAFE_NO_PAD.encode(aws_lc_rs::digest::digest(
+                &aws_lc_rs::digest::SHA256,
                 verifier.as_bytes(),
             ));
             if owner != client || computed != challenge {

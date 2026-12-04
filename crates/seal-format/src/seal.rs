@@ -1,14 +1,14 @@
 //! Sealing a secret to a public key, and opening it with the private key.
 //!
-//! HPKE (RFC 9180), base mode: `DHKEM(X25519, HKDF-SHA256)`, `HKDF-SHA256`,
-//! `AES-256-GCM`, with the constant `info` of [`INFO`]. `docs/format.md`
-//! describes the format, and `vectors/` has test vectors.
+//! HPKE (RFC 9180 + PQ extensions), base mode: `X-Wing` (`ML-KEM-768` + `X25519`,
+//! `0x647a`), `HKDF-SHA256`, `AES-256-GCM`, with the constant `info` of [`INFO`].
+//! `docs/format.md` describes the format, and `vectors/` has test vectors.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hpke::aead::AesGcm256;
 use hpke::kdf::HkdfSha256;
-use hpke::kem::X25519HkdfSha256;
+use hpke::kem::XWing;
 use hpke::{Deserializable, HpkeError, Kem, OpModeS, Serializable};
 use zeroize::Zeroizing;
 
@@ -18,15 +18,19 @@ use crate::id::{FieldName, ItemId, KeyId, KeysetId};
 use crate::policy::Policy;
 
 /// HPKE's `info`, fixed for this version of the format.
-pub const INFO: &[u8] = b"seal/v1";
+pub const INFO: &[u8] = b"seal/v2";
 /// The prefix of the associated data.
-const AAD_PREFIX: &[u8] = b"seal/v1/aad";
+const AAD_PREFIX: &[u8] = b"seal/v2/aad";
 
-/// The length of an X25519 key.
-pub const KEY_BYTES: usize = 32;
+/// The length of an X-Wing private key (the 32-byte seed).
+pub const PRIVATE_KEY_BYTES: usize = 32;
+/// The length of an X-Wing public key (ML-KEM-768 + X25519).
+pub const PUBLIC_KEY_BYTES: usize = 1216;
+/// The base64url length of a public key, rounded up.
+const URL_SAFE_NO_PAD_LEN_OF_PUBLIC_KEY: usize = PUBLIC_KEY_BYTES.div_ceil(3) * 4;
 
-type EncappedKey = <X25519HkdfSha256 as Kem>::EncappedKey;
-type HpkePublicKey = <X25519HkdfSha256 as Kem>::PublicKey;
+type EncappedKey = <XWing as Kem>::EncappedKey;
+type HpkePublicKey = <XWing as Kem>::PublicKey;
 
 /// Where a value is stored. A value does not open anywhere else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,9 +44,9 @@ pub struct Binding<'a> {
 }
 
 /// A keyset's public key. Sealing needs nothing else. In JSON it is base64url.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct PublicKey([u8; KEY_BYTES]);
+pub struct PublicKey(Box<[u8; PUBLIC_KEY_BYTES]>);
 
 impl TryFrom<String> for PublicKey {
     type Error = FormatError;
@@ -65,10 +69,9 @@ impl PublicKey {
     ///
     /// Returns [`FormatError::InvalidKey`] if the length is wrong.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
-        bytes
-            .try_into()
-            .map(Self)
-            .map_err(|_| FormatError::InvalidKey)
+        let array: [u8; PUBLIC_KEY_BYTES] =
+            bytes.try_into().map_err(|_| FormatError::InvalidKey)?;
+        Ok(Self(Box::new(array)))
     }
 
     /// Parses a public key from base64url.
@@ -77,6 +80,9 @@ impl PublicKey {
     ///
     /// Returns [`FormatError::InvalidKey`] if it is malformed.
     pub fn from_base64url(encoded: &str) -> Result<Self, FormatError> {
+        if encoded.len() > URL_SAFE_NO_PAD_LEN_OF_PUBLIC_KEY {
+            return Err(FormatError::InvalidKey);
+        }
         let bytes = URL_SAFE_NO_PAD
             .decode(encoded)
             .map_err(|_| FormatError::InvalidKey)?;
@@ -85,23 +91,23 @@ impl PublicKey {
 
     /// The public key's bytes.
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8; KEY_BYTES] {
+    pub fn as_bytes(&self) -> &[u8; PUBLIC_KEY_BYTES] {
         &self.0
     }
 
     /// The public key in base64url.
     #[must_use]
     pub fn to_base64url(&self) -> String {
-        URL_SAFE_NO_PAD.encode(self.0)
+        URL_SAFE_NO_PAD.encode(self.0.as_ref())
     }
 
-    fn to_hpke(self) -> Result<HpkePublicKey, FormatError> {
-        HpkePublicKey::from_bytes(&self.0).map_err(|_| FormatError::InvalidKey)
+    fn to_hpke(&self) -> Result<HpkePublicKey, FormatError> {
+        HpkePublicKey::from_bytes(self.0.as_ref()).map_err(|_| FormatError::InvalidKey)
     }
 }
 
 /// The associated data that binds a value to where it is stored:
-/// `"seal/v1/aad" || u8(v) || lp(keyset) || lp(kid) || lp(item) || lp(field)`,
+/// `"seal/v2/aad" || u8(v) || lp(keyset) || lp(kid) || lp(item) || lp(field)`,
 /// where `lp(x)` is `x` prefixed by its length as a big-endian `u16`.
 ///
 /// # Errors
@@ -154,7 +160,7 @@ pub fn seal(
         secret,
         policy,
         |key, plaintext, aad| {
-            hpke::single_shot_seal::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
+            hpke::single_shot_seal::<AesGcm256, HkdfSha256, XWing>(
                 &OpModeS::Base,
                 key,
                 INFO,
@@ -217,7 +223,7 @@ fn encode_plaintext(secret: &[u8], policy: &Policy) -> Result<Zeroizing<Vec<u8>>
 }
 
 #[cfg(feature = "test-vectors")]
-pub use deterministic::seal_with_ephemeral_ikm;
+pub use deterministic::{EPHEMERAL_RANDOMNESS_BYTES, seal_with_ephemeral_ikm};
 
 /// Sealing with fixed randomness, for test vectors only.
 #[cfg(feature = "test-vectors")]
@@ -228,8 +234,12 @@ mod deterministic {
 
     use super::{
         AesGcm256, Binding, Envelope, FormatError, HkdfSha256, INFO, KeyId, OpModeS, Policy,
-        PublicKey, X25519HkdfSha256, seal_with,
+        PublicKey, XWing, seal_with,
     };
+
+    /// The randomness X-Wing encapsulation consumes: 32 bytes for ML-KEM-768 and 32
+    /// bytes for X25519.
+    pub const EPHEMERAL_RANDOMNESS_BYTES: usize = 64;
 
     /// Hands out fixed bytes. Never use this outside test vectors.
     struct FixedBytes<'a>(&'a [u8]);
@@ -259,10 +269,10 @@ mod deterministic {
 
     impl TryCryptoRng for FixedBytes<'_> {}
 
-    /// Seals with a fixed ephemeral key, derived from `ikm` as RFC 9180 does.
+    /// Seals with fixed encapsulation randomness, for test vectors.
     ///
     /// Available only with the `test-vectors` feature, which nothing but tests
-    /// enables: reusing an ephemeral key breaks the encryption.
+    /// enables: reusing encapsulation randomness breaks the encryption.
     ///
     /// # Errors
     ///
@@ -273,7 +283,7 @@ mod deterministic {
         binding: Binding<'_>,
         secret: &[u8],
         policy: &Policy,
-        ikm: &[u8; super::KEY_BYTES],
+        ikm: &[u8; EPHEMERAL_RANDOMNESS_BYTES],
     ) -> Result<Envelope, FormatError> {
         seal_with(
             public_key,
@@ -282,7 +292,7 @@ mod deterministic {
             secret,
             policy,
             |key, plaintext, aad| {
-                hpke::single_shot_seal_with_rng::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
+                hpke::single_shot_seal_with_rng::<AesGcm256, HkdfSha256, XWing>(
                     &OpModeS::Base,
                     key,
                     INFO,
@@ -310,13 +320,13 @@ mod opening {
 
     use super::{
         AesGcm256, Binding, Deserializable, EncappedKey, Engine, Envelope, FormatError, HkdfSha256,
-        INFO, KEY_BYTES, Kem, Policy, PublicKey, Serializable, URL_SAFE_NO_PAD, VERSION,
-        X25519HkdfSha256, Zeroizing, associated_data,
+        INFO, Kem, PRIVATE_KEY_BYTES, PUBLIC_KEY_BYTES, Policy, PublicKey, Serializable,
+        URL_SAFE_NO_PAD, VERSION, XWing, Zeroizing, associated_data,
     };
     use crate::envelope::ENC_BYTES;
     use crate::secret::Secret;
 
-    type HpkePrivateKey = <X25519HkdfSha256 as Kem>::PrivateKey;
+    type HpkePrivateKey = <XWing as Kem>::PrivateKey;
 
     /// A keyset's private key. Like [`Secret`], it wipes itself on drop, redacts
     /// `Debug`, and can be read only through an explicit `expose`.
@@ -326,11 +336,13 @@ mod opening {
         /// Generates a new key pair from the operating system's random source.
         #[must_use]
         pub fn generate() -> (Self, PublicKey) {
-            let (private, public) = X25519HkdfSha256::gen_keypair();
+            let (private, public) = XWing::gen_keypair();
             let mut bytes = private.to_bytes();
             let key = Self(Secret::new(&bytes));
             bytes.as_mut_slice().zeroize();
-            (key, PublicKey(public.to_bytes().into()))
+            let mut public_bytes = Box::new([0_u8; PUBLIC_KEY_BYTES]);
+            public_bytes.copy_from_slice(public.to_bytes().as_slice());
+            (key, PublicKey(public_bytes))
         }
 
         /// Wraps a private key's bytes. The caller still owns the original.
@@ -339,7 +351,7 @@ mod opening {
         ///
         /// Returns [`FormatError::InvalidKey`] if the length is wrong.
         pub fn from_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
-            if bytes.len() != KEY_BYTES {
+            if bytes.len() != PRIVATE_KEY_BYTES {
                 return Err(FormatError::InvalidKey);
             }
             Ok(Self(Secret::new(bytes)))
@@ -351,8 +363,10 @@ mod opening {
         ///
         /// Returns [`FormatError::InvalidKey`] if the key is malformed.
         pub fn public_key(&self) -> Result<PublicKey, FormatError> {
-            let public = X25519HkdfSha256::sk_to_pk(&self.to_hpke()?);
-            Ok(PublicKey(public.to_bytes().into()))
+            let public = XWing::sk_to_pk(&self.to_hpke()?);
+            let mut public_bytes = Box::new([0_u8; PUBLIC_KEY_BYTES]);
+            public_bytes.copy_from_slice(public.to_bytes().as_slice());
+            Ok(PublicKey(public_bytes))
         }
 
         /// Runs `read` with the key's bytes, such as to wrap them. The bytes
@@ -414,7 +428,7 @@ mod opening {
         }
         let aad = associated_data(envelope.v, &envelope.kid, binding)?;
         let enc = EncappedKey::from_bytes(&envelope.enc).map_err(|_| FormatError::OpenFailed)?;
-        let plaintext = hpke::single_shot_open::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
+        let plaintext = hpke::single_shot_open::<AesGcm256, HkdfSha256, XWing>(
             &OpModeR::Base,
             &private_key.to_hpke()?,
             &enc,

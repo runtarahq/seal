@@ -3,13 +3,14 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use seal_format::envelope::VERSION;
 use seal_format::id::KeyId;
 use seal_format::intake::{self, INTAKE_FIELD};
 use seal_format::policy::builder::{self, JwtOptions, OAuthClientAuth, OAuthConfig, PartSource};
 use seal_format::policy::{
     AzureService, HmacHash, JwtAlg, JwtAudience, JwtClaims, JwtHeader, PayloadMode, ResponseFormat,
 };
-use seal_format::seal::{associated_data, seal_with_ephemeral_ikm};
+use seal_format::seal::{EPHEMERAL_RANDOMNESS_BYTES, associated_data, seal_with_ephemeral_ikm};
 use seal_format::{Binding, FieldName, ItemId, KeysetId, Policy, PrivateKey};
 use serde_json::{Value, json};
 
@@ -397,7 +398,7 @@ struct Case {
     field: &'static str,
     secret: Vec<u8>,
     policy: Policy,
-    ephemeral_ikm: [u8; 32],
+    ephemeral_ikm: [u8; EPHEMERAL_RANDOMNESS_BYTES],
     /// For an intake envelope: what admitting it gives.
     admitted: Option<Value>,
 }
@@ -413,7 +414,7 @@ fn cases() -> Vec<Case> {
             field: "api_key",
             secret: "sk-live-example".as_bytes().to_vec(),
             policy: bearer.clone(),
-            ephemeral_ikm: [0x11; 32],
+            ephemeral_ikm: [0x11; EPHEMERAL_RANDOMNESS_BYTES],
             admitted: None,
         },
         Case {
@@ -424,7 +425,7 @@ fn cases() -> Vec<Case> {
             field: "api_key",
             secret: vec![0x00, 0xfb, 0xff, 0xfe, 0x3e, 0x3f, 0x80],
             policy: bearer.clone(),
-            ephemeral_ikm: [0x22; 32],
+            ephemeral_ikm: [0x22; EPHEMERAL_RANDOMNESS_BYTES],
             admitted: None,
         },
         Case {
@@ -435,7 +436,7 @@ fn cases() -> Vec<Case> {
             field: "api_key",
             secret: Vec::new(),
             policy: bearer,
-            ephemeral_ikm: [0x33; 32],
+            ephemeral_ikm: [0x33; EPHEMERAL_RANDOMNESS_BYTES],
             admitted: None,
         },
         Case {
@@ -446,7 +447,7 @@ fn cases() -> Vec<Case> {
             field: "client_secret.v1",
             secret: b"client-secret-example".to_vec(),
             policy: oauth_policy(),
-            ephemeral_ikm: [0x44; 32],
+            ephemeral_ikm: [0x44; EPHEMERAL_RANDOMNESS_BYTES],
             admitted: None,
         },
         Case {
@@ -457,7 +458,7 @@ fn cases() -> Vec<Case> {
             field: INTAKE_FIELD,
             secret: intake_object(),
             policy: intake_policy(),
-            ephemeral_ikm: [0x55; 32],
+            ephemeral_ikm: [0x55; EPHEMERAL_RANDOMNESS_BYTES],
             admitted: Some(admitted()),
         },
     ]
@@ -503,7 +504,7 @@ fn envelope_vectors() -> Value {
                 "field": case.field,
                 "secret_hex": hex(&case.secret),
                 "ephemeral_ikm_hex": hex(&case.ephemeral_ikm),
-                "aad_hex": hex(&associated_data(1, &kid, binding).unwrap()),
+                "aad_hex": hex(&associated_data(VERSION, &kid, binding).unwrap()),
                 "plaintext": plaintext_of(&case.policy, &case.secret),
                 "envelope": serde_json::from_str::<Value>(&envelope.to_json().unwrap()).unwrap(),
                 "must_not_open": [
@@ -525,13 +526,13 @@ fn envelope_vectors() -> Value {
         "description": "Sealed values with fixed ephemeral keys. See docs/format.md. The keys are for these vectors only.",
         "suite": {
             "mode": "base",
-            "kem": "DHKEM(X25519, HKDF-SHA256)",
-            "kem_id": 32,
+            "kem": "X-Wing",
+            "kem_id": 25722,
             "kdf": "HKDF-SHA256",
             "kdf_id": 1,
             "aead": "AES-256-GCM",
             "aead_id": 2,
-            "info": "seal/v1",
+            "info": "seal/v2",
         },
         "private_key_hex": hex(&PRIVATE_KEY),
         "public_key_hex": hex(public.as_bytes()),

@@ -10,15 +10,15 @@ implementation to compare against.
 One envelope holds one secret and its policy, as JSON:
 
 ```json
-{ "v": 1, "keyset": "acme", "kid": "k3", "enc": "…", "ct": "…" }
+{ "v": 2, "keyset": "acme", "kid": "k3", "enc": "…", "ct": "…" }
 ```
 
 | Field | Meaning |
 |---|---|
-| `v` | The format version: `1` |
+| `v` | The format version: `2` |
 | `keyset` | The keyset the value is sealed to |
 | `kid` | The key in that keyset |
-| `enc` | HPKE's encapsulated key: 32 bytes, base64url |
+| `enc` | HPKE's encapsulated key: 1120 bytes (ML-KEM-768 + X25519), base64url |
 | `ct` | HPKE's ciphertext, including the tag: 16 bytes to 64 KiB, base64url |
 
 Binary fields use base64url with no padding and no unused trailing bits. Parsers
@@ -37,16 +37,19 @@ safe as a path segment. Anything else is refused when sealing and opening.
 
 ## Encryption
 
-HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.html)), base mode:
+HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.html) with post-quantum KEM
+extensions, `draft-ietf-hpke-pq` / `draft-connolly-cfrg-xwing-kem`), base mode:
 
 | Parameter | Value |
 |---|---|
-| KEM | `DHKEM(X25519, HKDF-SHA256)` (`0x0020`) |
+| KEM | `X-Wing` (`ML-KEM-768` + `X25519`, `0x647a`) |
 | KDF | `HKDF-SHA256` (`0x0001`) |
 | AEAD | `AES-256-GCM` (`0x0002`) |
-| `info` | The ASCII string `seal/v1` |
+| `info` | The ASCII string `seal/v2` |
 
-Keys are 32 bytes. Sealing is single-shot: a new ephemeral key for each value.
+Private keys are 32-byte X-Wing seeds; public keys are 1216 bytes (1184-byte ML-KEM-768
+encapsulation key followed by 32-byte X25519 public key). Sealing is single-shot: fresh
+encapsulation randomness for each value.
 
 ## Associated data
 
@@ -54,7 +57,7 @@ The associated data binds a value to where it is stored, so a value copied to
 another record or field does not open. It is a canonical encoding, not JSON:
 
 ```
-"seal/v1/aad" || u8(v) || lp(keyset) || lp(kid) || lp(item) || lp(field)
+"seal/v2/aad" || u8(v) || lp(keyset) || lp(kid) || lp(item) || lp(field)
 lp(x) = u16_be(len(x)) || x
 ```
 
@@ -124,21 +127,21 @@ beside its own policy.
 
 ## Versioning
 
-From `0.1.0`, envelope `v: 1` and this encoding are stable: values sealed by `0.1.0`
-open in every later version. A change to the format is a new version number, and
-the committed vectors fail if the format changes by accident.
+Envelope `v: 2` is the only supported format version (hybrid post-quantum X-Wing). A
+change to the format is a new version number, and the committed vectors fail if the
+format changes by accident.
 
 ## Test vectors
 
 | File | Contents |
 |---|---|
-| [`vectors/envelope.json`](../vectors/envelope.json) | Sealed values with fixed ephemeral keys: inputs, associated data, plaintext, envelope, and changed bindings that must not open. One is an intake envelope, with what admitting it gives under `admitted`: each field's secret, its policy's digest, and the plaintext of the value seal makes |
+| [`vectors/envelope.json`](../vectors/envelope.json) | Sealed values with fixed encapsulation randomness: inputs, associated data, plaintext, envelope, and changed bindings that must not open. One is an intake envelope, with what admitting it gives under `admitted`: each field's secret, its policy's digest, and the plaintext of the value seal makes |
 | [`vectors/policy.json`](../vectors/policy.json) | Policies to accept, in canonical form, and to refuse |
 
-The ephemeral key comes from `DeriveKeyPair(ephemeral_ikm_hex)`, as in RFC 9180, and
-fixing it is what makes the vectors deterministic. Real sealing must use a new
-random key each time. In `seal-format`, fixed randomness exists only behind the
-`test-vectors` feature, which only tests enable.
+Encapsulation uses 64 bytes of fixed randomness (32 bytes for ML-KEM-768 and 32 bytes for
+X25519), which makes the vectors deterministic. Real sealing must use fresh random bytes
+each time. In `seal-format`, fixed randomness exists only behind the `test-vectors`
+feature, which only tests enable.
 
 To regenerate the files, which should only be needed for a new vector:
 

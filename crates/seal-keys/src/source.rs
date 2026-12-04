@@ -204,7 +204,7 @@ fn read_keyset(
 fn write_temporary(dir: &Path, key: &WrappedKey) -> Result<(PathBuf, PathBuf), KeyError> {
     let json = serde_json::to_vec_pretty(key).map_err(|_| KeyError::Unavailable)?;
     let mut random = [0_u8; 8];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut random)
         .map_err(|_| KeyError::Unavailable)?;
     let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     let temporary = dir.join(format!(".{}.{suffix}.tmp", key.kid));

@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use seal_format::id::KeyId;
 use seal_format::{KeysetId, PrivateKey};
 use zeroize::Zeroizing;
@@ -165,7 +165,7 @@ impl FileKeyWrap {
         let key = UnboundKey::new(&AES_256_GCM, bytes)
             .map_err(|_| KeyError::Invalid("the wrapping key is not valid"))?;
         // The id is a short hash, which identifies the key without revealing it.
-        let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
         let id = format!(
             "file:{}",
             digest.as_ref()[..8]

@@ -1368,7 +1368,8 @@ mod tests {
             return;
         };
         let mut random = [0_u8; 6];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random).unwrap();
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut random)
+            .unwrap();
         let run: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let config = S3KeySourceConfig {
             endpoint,

@@ -1,7 +1,7 @@
 //! The sealed value's JSON form.
 //!
 //! ```json
-//! { "v": 1, "keyset": "acme", "kid": "k3", "enc": "…", "ct": "…" }
+//! { "v": 2, "keyset": "acme", "kid": "k3", "enc": "…", "ct": "…" }
 //! ```
 //!
 //! Parsing refuses anything unexpected, including encodings that would decode
@@ -15,9 +15,9 @@ use crate::error::FormatError;
 use crate::id::{KeyId, KeysetId};
 
 /// The only envelope version.
-pub const VERSION: u8 = 1;
-/// The length of an X25519 encapsulated key.
-pub const ENC_BYTES: usize = 32;
+pub const VERSION: u8 = 2;
+/// The length of an X-Wing (ML-KEM-768 + X25519) encapsulated key.
+pub const ENC_BYTES: usize = 1120;
 /// The length of an AES-GCM tag, and so the shortest possible ciphertext.
 pub const TAG_BYTES: usize = 16;
 /// The longest ciphertext. Secrets are small, and certificate chains fit.
@@ -88,6 +88,9 @@ impl TryFrom<RawEnvelope> for Envelope {
             return Err(FormatError::InvalidEnvelope("unknown version"));
         }
         // Checked before decoding, so an oversized value costs no allocation.
+        if raw.enc.len() > URL_SAFE_NO_PAD_LEN_OF_ENC {
+            return Err(FormatError::InvalidEnvelope("enc has the wrong length"));
+        }
         if raw.ct.len() > URL_SAFE_NO_PAD_LEN_OF_MAX_CT {
             return Err(FormatError::InvalidEnvelope("ct is too long"));
         }
@@ -128,6 +131,8 @@ impl From<Envelope> for RawEnvelope {
     }
 }
 
+/// The base64url length of an encapsulated key, rounded up.
+const URL_SAFE_NO_PAD_LEN_OF_ENC: usize = ENC_BYTES.div_ceil(3) * 4;
 /// The base64url length of the longest ciphertext, rounded up.
 const URL_SAFE_NO_PAD_LEN_OF_MAX_CT: usize = MAX_CT_BYTES.div_ceil(3) * 4;
 
@@ -143,7 +148,7 @@ mod tests {
 
     fn valid() -> Value {
         json!({
-            "v": 1,
+            "v": 2,
             "keyset": "acme",
             "kid": "k3",
             "enc": b64(&[7; ENC_BYTES]),
@@ -176,7 +181,7 @@ mod tests {
         assert_eq!(
             envelope.to_json().unwrap(),
             format!(
-                "{{\"v\":1,\"keyset\":\"acme\",\"kid\":\"k3\",\"enc\":\"{}\",\"ct\":\"{}\"}}",
+                "{{\"v\":2,\"keyset\":\"acme\",\"kid\":\"k3\",\"enc\":\"{}\",\"ct\":\"{}\"}}",
                 b64(&[7; ENC_BYTES]),
                 b64(&[9; 40])
             )
@@ -187,11 +192,12 @@ mod tests {
     fn refuses_unknown_versions() {
         for version in [
             json!(0),
-            json!(2),
+            json!(1),
+            json!(3),
             json!(255),
             json!(256),
-            json!("1"),
-            json!(1.5),
+            json!("2"),
+            json!(2.5),
         ] {
             assert!(parse(&changed("v", version.clone())).is_err(), "{version}");
         }
@@ -212,7 +218,7 @@ mod tests {
     #[test]
     fn refuses_duplicate_fields() {
         let json = format!(
-            "{{\"v\":1,\"v\":1,\"keyset\":\"a\",\"kid\":\"k\",\"enc\":\"{}\",\"ct\":\"{}\"}}",
+            "{{\"v\":2,\"v\":2,\"keyset\":\"a\",\"kid\":\"k\",\"enc\":\"{}\",\"ct\":\"{}\"}}",
             b64(&[7; ENC_BYTES]),
             b64(&[9; 40])
         );
@@ -254,7 +260,7 @@ mod tests {
 
     #[test]
     fn refuses_nonzero_trailing_bits_so_a_value_has_one_written_form() {
-        // 32 bytes take 43 characters, and the last carries two unused bits.
+        // 1120 bytes take 1494 characters, and the last carries four unused bits.
         let canonical = b64(&[0_u8; ENC_BYTES]);
         assert!(canonical.ends_with('A'));
         let mut other = canonical;
@@ -265,7 +271,7 @@ mod tests {
 
     #[test]
     fn errors_do_not_echo_the_input() {
-        let error = Envelope::from_json(b"{\"v\":1,\"keyset\":\"SECRETVALUE/\"}").unwrap_err();
+        let error = Envelope::from_json(b"{\"v\":2,\"keyset\":\"SECRETVALUE/\"}").unwrap_err();
         assert!(!error.to_string().contains("SECRETVALUE"));
         assert!(!format!("{error:?}").contains("SECRETVALUE"));
         Envelope::from_json(b"not json").unwrap_err();

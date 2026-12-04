@@ -8,7 +8,7 @@
 //! A presigned URL is a credential the caller can copy, so query-string signing is
 //! only for a rule that allows it, for S3, within the lifetime the rule gives.
 //!
-//! Signed with `ring`'s HMAC-SHA-256 and SHA-256, as JWTs are.
+//! Signed with `aws-lc-rs`'s HMAC-SHA-256 and SHA-256, as JWTs are.
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use percent_encoding::percent_encode;

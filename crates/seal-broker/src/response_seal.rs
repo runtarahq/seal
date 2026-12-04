@@ -449,7 +449,7 @@ mod tests {
     fn sealer(
         public: &PublicKey,
     ) -> impl FnMut(&SealedField, &[u8]) -> Result<Envelope, BrokerError> {
-        let public = *public;
+        let public = public.clone();
         move |field, plaintext| {
             let (keyset, item) = (KeysetId::new("acme").unwrap(), ItemId::new("c_1").unwrap());
             let binding = Binding {

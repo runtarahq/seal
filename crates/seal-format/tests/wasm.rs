@@ -4,16 +4,36 @@
 #![cfg(all(target_arch = "wasm32", feature = "wasm"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use seal_format::Envelope;
 use seal_format::wasm::seal;
 use wasm_bindgen_test::wasm_bindgen_test;
 
-/// The public key from `vectors/envelope.json`.
-const PUBLIC_KEY: &str = "OmuDz0Tdc7vF6Cuc5RAhMCgpbH--sv4KbUkKCxpZkVk";
 const POLICY: &str = r#"{"rules":[{"destination":{"scheme":"https","host":"api.example.com"},"inject":{"header":{"name":"Authorization","format":"Bearer {}"}}}]}"#;
 
+/// The public key from `vectors/envelope.json`, in base64url.
+fn public_key() -> String {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../vectors/envelope.json")).unwrap();
+    let hex = vectors["public_key_hex"].as_str().unwrap();
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
 fn seal_fixture(secret: &[u8]) -> Result<String, String> {
-    seal(PUBLIC_KEY, "k3", "acme", "c_123", "api_key", secret, POLICY)
+    seal(
+        &public_key(),
+        "k3",
+        "acme",
+        "c_123",
+        "api_key",
+        secret,
+        POLICY,
+    )
 }
 
 #[wasm_bindgen_test]
@@ -36,18 +56,19 @@ fn sealing_twice_gives_different_envelopes() {
 
 #[wasm_bindgen_test]
 fn refuses_invalid_input_and_names_what_is_wrong() {
+    let public_key = public_key();
     let seal_with = |key: &str, keyset: &str, policy: &str| {
         seal(key, "k3", keyset, "c_123", "api_key", b"x", policy).unwrap_err()
     };
     assert_eq!(seal_with("not base64!", "acme", POLICY), "invalid key");
-    assert_eq!(seal_with(PUBLIC_KEY, "..", POLICY), "invalid keyset");
-    assert!(seal_with(PUBLIC_KEY, "acme", "{}").starts_with("invalid policy"));
+    assert_eq!(seal_with(&public_key, "..", POLICY), "invalid keyset");
+    assert!(seal_with(&public_key, "acme", "{}").starts_with("invalid policy"));
 }
 
 #[wasm_bindgen_test]
 fn errors_do_not_echo_the_input() {
     let error = seal(
-        PUBLIC_KEY,
+        &public_key(),
         "k3",
         "acme",
         "c_123",

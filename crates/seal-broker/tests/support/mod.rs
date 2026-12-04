@@ -169,7 +169,7 @@ impl Keys for RecordingKeys {
         if keyset.as_str() != "acme" {
             return Err(KeyError::UnknownKeyset);
         }
-        Ok((kid(), self.public))
+        Ok((kid(), self.public.clone()))
     }
 }
 

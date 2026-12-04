@@ -1,17 +1,17 @@
 //! Signs the short-lived JWTs of `jwt_assertion`: client assertions for
 //! `private_key_jwt`, and assertions for the JWT bearer grant.
 //!
-//! Signed with `ring`, which seal already uses for TLS. The JWT goes only into the
+//! Signed with `aws-lc-rs`, which seal already uses for TLS. The JWT goes only into the
 //! request, never back to the caller.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, RSA_PKCS1_SHA256, RSA_PSS_SHA256, RsaKeyPair,
 };
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject;
 use seal_format::policy::{JwtAlg, JwtClaims, JwtHeader};
@@ -54,7 +54,7 @@ fn der_length(length: usize) -> Vec<u8> {
     }
 }
 
-/// Wraps a SEC1 P-256 private key as PKCS#8, which is what `ring` reads.
+/// Wraps a SEC1 P-256 private key as PKCS#8, which is what `aws-lc-rs` reads.
 fn sec1_to_pkcs8(sec1: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut octets = vec![0x04];
     octets.extend(der_length(sec1.len()));
@@ -67,7 +67,7 @@ fn sec1_to_pkcs8(sec1: &[u8]) -> Zeroizing<Vec<u8>> {
     pkcs8
 }
 
-fn parse_key(pem: &[u8], alg: JwtAlg, random: &SystemRandom) -> Result<SigningKey, BrokerError> {
+fn parse_key(pem: &[u8], alg: JwtAlg) -> Result<SigningKey, BrokerError> {
     let der = PrivateKeyDer::from_pem_slice(pem).map_err(|_| bad_key())?;
     match (alg, der) {
         (JwtAlg::RS256 | JwtAlg::PS256, PrivateKeyDer::Pkcs8(der)) => {
@@ -80,16 +80,14 @@ fn parse_key(pem: &[u8], alg: JwtAlg, random: &SystemRandom) -> Result<SigningKe
                 .map(SigningKey::Rsa)
                 .map_err(|_| bad_key())
         }
-        (JwtAlg::ES256, PrivateKeyDer::Pkcs8(der)) => EcdsaKeyPair::from_pkcs8(
-            &ECDSA_P256_SHA256_FIXED_SIGNING,
-            der.secret_pkcs8_der(),
-            random,
-        )
-        .map(SigningKey::Ecdsa)
-        .map_err(|_| bad_key()),
+        (JwtAlg::ES256, PrivateKeyDer::Pkcs8(der)) => {
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der.secret_pkcs8_der())
+                .map(SigningKey::Ecdsa)
+                .map_err(|_| bad_key())
+        }
         (JwtAlg::ES256, PrivateKeyDer::Sec1(der)) => {
             let pkcs8 = sec1_to_pkcs8(der.secret_sec1_der());
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, random)
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8)
                 .map(SigningKey::Ecdsa)
                 .map_err(|_| bad_key())
         }
@@ -130,7 +128,7 @@ pub struct JwtParts<'a> {
 /// algorithm, and [`ErrorCode::Internal`] if signing fails.
 pub fn sign(parts: &JwtParts<'_>, key_pem: &[u8]) -> Result<Zeroizing<String>, BrokerError> {
     let random = SystemRandom::new();
-    let key = parse_key(key_pem, parts.alg, &random)?;
+    let key = parse_key(key_pem, parts.alg)?;
     let failed = || BrokerError::new(ErrorCode::Internal, "could not sign a JWT");
 
     let iat = parts
@@ -190,8 +188,8 @@ pub fn sign(parts: &JwtParts<'_>, key_pem: &[u8]) -> Result<Zeroizing<String>, B
     let mut jwt = Zeroizing::new(format!("{}.{}", encode(&header)?, encode(&claims)?));
     let signature = match key {
         SigningKey::Rsa(key) => {
-            let mut signature = vec![0; key.public().modulus_len()];
-            let padding: &dyn ring::signature::RsaEncoding = match parts.alg {
+            let mut signature = vec![0; key.public_modulus_len()];
+            let padding: &dyn aws_lc_rs::signature::RsaEncoding = match parts.alg {
                 JwtAlg::PS256 => &RSA_PSS_SHA256,
                 _ => &RSA_PKCS1_SHA256,
             };
@@ -215,7 +213,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
-    use ring::signature::{
+    use aws_lc_rs::signature::{
         ECDSA_P256_SHA256_FIXED, KeyPair, RSA_PKCS1_2048_8192_SHA256, RSA_PSS_2048_8192_SHA256,
         UnparsedPublicKey,
     };
@@ -343,14 +341,12 @@ mod tests {
     #[test]
     fn es256_signs_with_a_pkcs8_or_sec1_key_in_fixed_form() {
         let (claims, header) = (claims(), JwtHeader::default());
-        let random = SystemRandom::new();
         for name in ["ec-pkcs8.pem", "ec-sec1.pem"] {
             let jwt = sign(&parts(JwtAlg::ES256, &claims, &header), &fixture(name)).unwrap();
             let (header, _, signature, input) = decode(&jwt);
             assert_eq!(header["alg"], "ES256");
             assert_eq!(signature.len(), 64, "JWS uses r || s, not DER");
-            let SigningKey::Ecdsa(key) = parse_key(&fixture(name), JwtAlg::ES256, &random).unwrap()
-            else {
+            let SigningKey::Ecdsa(key) = parse_key(&fixture(name), JwtAlg::ES256).unwrap() else {
                 unreachable!()
             };
             UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, key.public_key().as_ref())
