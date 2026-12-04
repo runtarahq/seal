@@ -35,7 +35,8 @@ socket is group-readable, so add the application's user to seal's group.
 Use the [container image](../deploy/container/Dockerfile) or the binary, with the
 [configuration](../deploy/config/separate-machine.toml). The image is published as
 `ghcr.io/runtarahq/seal` for amd64 and arm64: a release is tagged with its version, such
-as `0.1.0`, and `latest`; `main` follows the main branch. Those tags move. Every image
+as `0.1.0`, and `latest`; `main` and `dev` follow the main branch, whose files (the
+sealer and `seal-wasm.tar.gz`) the rolling `dev` pre-release holds. Those tags move. Every image
 also has the tag `sha-<commit>`, which does not, and a signed statement that the CI
 workflow of this repository built it from that commit. Deploy an image by its digest, and
 check the statement first:
