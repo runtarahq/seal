@@ -108,7 +108,7 @@ jobs:
         run: |
           cp "target/$TARGET/release/seal-sealer" "seal-sealer-linux-$ARCH"
           echo "$ARCH=$(sha256sum "seal-sealer-linux-$ARCH" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-      - if: github.ref_type == 'tag'
+      - if: github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sealer-${{ matrix.arch }}
@@ -258,7 +258,7 @@ jobs:
         run: |
           scripts/package-wasm.sh seal-wasm.tar.gz
           echo "archive=$(sha256sum seal-wasm.tar.gz | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-      - if: github.ref_type == 'tag'
+      - if: github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wasm
@@ -312,7 +312,7 @@ jobs:
           TARGET: ${{ matrix.target }}
 
   # Publishes the tested images to ghcr.io once every other job has passed. A push to
-  # main moves `main`; a tag `v1.2.3` publishes `1.2.3` and moves `latest`. Every
+  # main moves `main` and `dev`; a tag `v1.2.3` publishes `1.2.3` and moves `latest`. Every
   # publication also has a tag naming its commit, which never moves, and a signed
   # statement of where it was built, which `gh attestation verify` checks.
   publish:
@@ -356,7 +356,8 @@ jobs:
             # A pre-release, such as 1.2.3-rc.1, does not become `latest`.
             case "$version" in *-*) ;; *) tags="$tags latest" ;; esac
           else
-            tags="$tags $GITHUB_REF_NAME"
+            # `dev`, as the rolling development builds of the projects using seal are named.
+            tags="$tags $GITHUB_REF_NAME dev"
           fi
           echo "TAGS=$tags" >> "$GITHUB_ENV"
       # Each by its own name, and nothing else a job of this run may have uploaded.
@@ -479,6 +480,62 @@ jobs:
           case "$version" in *-*) set -- --prerelease ;; *) set -- ;; esac
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$version" \
             --notes-file notes.md "$@" \
+            seal-sealer-linux-amd64 seal-sealer-linux-arm64 seal-wasm.tar.gz SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
+  # On a push to main, the rolling `dev` pre-release: what a tag's release holds, of
+  # this commit, replaced on every push, with the `dev` tag moved to it. Projects
+  # building against seal's main take the WebAssembly sealer from
+  # releases/download/dev/seal-wasm.tar.gz, as their releases take a version's.
+  dev-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - publish
+      - sealer
+      - wasm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    concurrency:
+      group: dev-release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sealer-amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sealer-arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasm
+      - name: The files are the ones that were checked
+        run: |
+          test -n "$AMD64" && test -n "$ARM64" && test -n "$WASM"
+          printf '%s  %s\n' \
+            "$AMD64" seal-sealer-linux-amd64 \
+            "$ARM64" seal-sealer-linux-arm64 \
+            "$WASM" seal-wasm.tar.gz > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+        env:
+          AMD64: ${{ needs.sealer.outputs.amd64 }}
+          ARM64: ${{ needs.sealer.outputs.arm64 }}
+          WASM: ${{ needs.wasm.outputs.archive }}
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            seal-sealer-linux-amd64
+            seal-sealer-linux-arm64
+            seal-wasm.tar.gz
+      - name: Replace the dev release
+        run: |
+          gh release delete dev --cleanup-tag --yes 2>/dev/null || true
+          gh release create dev --prerelease --latest=false --target "$GITHUB_SHA" \
+            --title "Development snapshot (dev)" \
+            --notes "Rolling development snapshot of main at $GITHUB_SHA, replaced on every push to main; the image is ghcr.io/$GITHUB_REPOSITORY:dev. Not for production." \
             seal-sealer-linux-amd64 seal-sealer-linux-arm64 seal-wasm.tar.gz SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}

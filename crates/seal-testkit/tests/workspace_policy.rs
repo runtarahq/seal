@@ -404,9 +404,21 @@ fn only_the_files_that_were_checked_are_released() {
     assert!(sealer.contains("seal-format feature \"open\""));
     let wasm = workflow.split("\n  wasm:\n").nth(1).unwrap();
     assert!(wasm.contains("scripts/package-wasm.sh seal-wasm.tar.gz"));
-    // No job but these two may write to the repository or sign for it.
-    assert_eq!(workflow.matches("contents: write").count(), 1);
-    assert_eq!(workflow.matches("id-token: write").count(), 2);
+    // The rolling dev pre-release takes the same files the same way: only from main,
+    // once the image of the same commit is published, and each checked, then
+    // attested, before it is released.
+    let dev = workflow.split("\n  dev-release:\n").nth(1).unwrap();
+    assert!(dev.contains("if: github.event_name == 'push' && github.ref == 'refs/heads/main'"));
+    assert!(dev.contains("      - publish\n"));
+    assert!(!dev.contains("pattern:") && !dev.contains("merge-multiple"));
+    let check = dev.find("sha256sum --check --strict").unwrap();
+    let attest = dev.find("uses: actions/attest-build-provenance@").unwrap();
+    let create = dev.find("gh release create dev").unwrap();
+    assert!(check < attest && attest < create);
+    // No job but these three (the image, a tag's release, the dev release) may write
+    // to the repository or sign for it.
+    assert_eq!(workflow.matches("contents: write").count(), 2);
+    assert_eq!(workflow.matches("id-token: write").count(), 3);
 }
 
 #[test]
