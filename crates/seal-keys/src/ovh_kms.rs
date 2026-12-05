@@ -3,8 +3,9 @@
 //! `POST <endpoint>/api/<okms id>/v1/servicekey/<key id>/{encrypt,decrypt}`.
 //!
 //! The keyset and kid go as the KMS's `context`, its additional authenticated data,
-//! so a wrapped key moved to another keyset or kid does not unwrap. What is stored is
-//! the KMS's ciphertext, a JWE string, as it came.
+//! so a wrapped key moved to another keyset or kid does not unwrap: their SHA-256,
+//! as the KMS takes a context of at most 64 characters. What is stored is the KMS's
+//! ciphertext, a JWE string, as it came.
 
 use std::time::Duration;
 
@@ -103,10 +104,24 @@ fn is_uuid(value: &str) -> bool {
         })
 }
 
-/// The KMS's `context` for a key: the associated data of a file-wrapped key, in
-/// base64url, since a context is text.
+/// The most the KMS takes as a context, in characters: a longer one is refused
+/// (400, error 50405377, "maximum string length is 64").
+const MAX_CONTEXT: usize = 64;
+
+/// The KMS's `context` for a key: the SHA-256 of the associated data of a
+/// file-wrapped key (its keyset and kid), in base64url, 43 characters whatever the
+/// identifiers' lengths.
 fn context(keyset: &KeysetId, kid: &KeyId) -> String {
-    URL_SAFE_NO_PAD.encode(associated_data(keyset, kid))
+    let digest = ring::digest::digest(&ring::digest::SHA256, &associated_data(keyset, kid));
+    URL_SAFE_NO_PAD.encode(digest.as_ref())
+}
+
+/// The context seal sent before: the associated data itself, in base64url. The KMS
+/// took it only when it was at most 64 characters, so a key wrapped then has it,
+/// and still unwraps with it; for longer identifiers there is none.
+fn earlier_context(keyset: &KeysetId, kid: &KeyId) -> Option<String> {
+    let context = URL_SAFE_NO_PAD.encode(associated_data(keyset, kid));
+    (context.len() <= MAX_CONTEXT).then_some(context)
 }
 
 #[derive(Serialize)]
@@ -265,9 +280,23 @@ impl KeyWrap for OvhKmsWrap {
         if !ciphertext.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(KeyError::Unavailable);
         }
+        match self.decrypt(ciphertext, &context(keyset, kid)).await {
+            // A key wrapped before the context was a digest unwraps with the one it had.
+            Err(error) => match earlier_context(keyset, kid) {
+                Some(earlier) => self.decrypt(ciphertext, &earlier).await.map_err(|_| error),
+                None => Err(error),
+            },
+            key => key,
+        }
+    }
+}
+
+impl OvhKmsWrap {
+    /// Has the KMS decrypt `ciphertext` with `context`.
+    async fn decrypt(&self, ciphertext: &str, context: &str) -> Result<PrivateKey, KeyError> {
         let body = serde_json::to_vec(&DecryptRequest {
             ciphertext,
-            context: &context(keyset, kid),
+            context,
         })
         .map_err(|_| KeyError::Unavailable)?;
         let response = self
@@ -354,6 +383,26 @@ mod tests {
         let mut bad = config();
         bad.ca_pem = Some("not a certificate".to_owned());
         assert!(OvhKmsWrap::new(&bad).is_err());
+    }
+
+    #[test]
+    fn the_context_fits_the_kms_whatever_the_identifiers() {
+        // A tenant's keyset (32 characters) and the longest identifiers there are:
+        // the associated data alone would make a context the KMS refuses.
+        for (keyset, kid) in [
+            ("4f9a2c0d8e7b6a5f4e3d2c1b0a9f8e7d", "k1"),
+            (&"a".repeat(128)[..], &"k".repeat(128)[..]),
+        ] {
+            let (keyset, kid) = (KeysetId::new(keyset).unwrap(), KeyId::new(kid).unwrap());
+            assert_eq!(context(&keyset, &kid).len(), 43);
+            assert!(context(&keyset, &kid).len() <= MAX_CONTEXT);
+            assert!(earlier_context(&keyset, &kid).is_none(), "{keyset:?}");
+        }
+        // Short identifiers had a context the KMS took, which a key wrapped then has.
+        let (a, k) = (KeysetId::new("a").unwrap(), KeyId::new("k").unwrap());
+        let earlier = earlier_context(&a, &k).expect("a short context");
+        assert!(earlier.len() <= MAX_CONTEXT);
+        assert_ne!(earlier, context(&a, &k));
     }
 
     #[test]

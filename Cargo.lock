@@ -975,9 +975,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -2291,9 +2291,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "polyval"
@@ -2880,7 +2880,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seal"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2920,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "seal-broker"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "aws-credential-types",
@@ -2957,7 +2957,7 @@ dependencies = [
 
 [[package]]
 name = "seal-client"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2982,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "seal-format"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -3000,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "seal-keys"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "seal-proto"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "prost",
  "protox",
@@ -3048,7 +3048,7 @@ dependencies = [
 
 [[package]]
 name = "seal-sealer"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "clap",
  "seal-format",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "seal-testkit"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
