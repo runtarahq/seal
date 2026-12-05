@@ -351,8 +351,9 @@ jobs:
             # The tag names the version the binary reports.
             grep -q -x -F "version = \"$version\"" Cargo.toml
             tags="$tags $version"
-            # A pre-release, such as 1.2.3-rc.1, does not become `latest`.
-            case "$version" in *-*) ;; *) tags="$tags latest" ;; esac
+            # A pre-release, such as 1.2.3-rc.1, does not become `latest`; nor
+            # does a fix to the 0.3 line, released after 0.4 (this branch).
+            case "$version" in *-* | 0.3.*) ;; *) tags="$tags latest" ;; esac
           else
             tags="$tags $GITHUB_REF_NAME"
           fi
