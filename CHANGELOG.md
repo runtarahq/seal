@@ -5,6 +5,21 @@ All notable changes to seal are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Security fixes are also announced as
 GitHub Security Advisories.
 
+## [0.3.2]
+
+### Fixed
+
+- Wrapping with an OVHcloud KMS key failed for any keyset of 32 characters or more
+  (`seal rewrap`: "the keys could not be loaded"; the KMS: 400, error 50405377): the
+  KMS takes a `context` of at most 64 characters, and seal sent the key's associated
+  data itself. The context is now that data's SHA-256 (43 characters), which still
+  binds the wrapped key to its keyset and kid. A key wrapped with the earlier context
+  still unwraps.
+
+### Security
+
+- curve25519-dalek 5.1.0 (RUSTSEC-2026-0620).
+
 ## [0.3.1]
 
 ### Changed
@@ -180,6 +195,7 @@ The first release.
 - The [threat model](docs/threat-model.md) states what seal does and does not protect
   against.
 
+[0.3.2]: https://github.com/runtarahq/seal/releases/tag/v0.3.2
 [0.3.1]: https://github.com/runtarahq/seal/releases/tag/v0.3.1
 [0.3.0]: https://github.com/runtarahq/seal/releases/tag/v0.3.0
 [0.2.0]: https://github.com/runtarahq/seal/releases/tag/v0.2.0
