@@ -34,6 +34,9 @@ GitHub Security Advisories.
   an explicit `end` message; a stream that ends without one, or an `FtpStream` dropped
   without being shut down, abandons the upload, which the server then does not take as
   complete. It needs the `connect` operation. See [`docs/ftps.md`](docs/ftps.md).
+- FTPS tested against vsftpd 3.0.5, ProFTPD 1.3.8 and Pure-FTPd 1.0.52 in containers,
+  in all three modes, over explicit and implicit TLS and TLS 1.3 and 1.2; CI's
+  container job runs them.
 
 ## [0.4.0]
 

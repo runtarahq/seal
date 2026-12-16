@@ -204,3 +204,29 @@ application can use it, and again when it ends, with its bytes each way and the
 server's final reply code in `status`. Its record has `op` `ftp`, the operation as its
 `method`, its `path`, and for a rename, the new path in `to`. A caller needs the
 `connect` operation, as for SSH. Each session holds one of `max_concurrent_streams`.
+
+## Tested against
+
+vsftpd 3.0.5, ProFTPD 1.3.8 with `mod_tls`, and Pure-FTPd 1.0.52, each in a container
+built on a pinned Alpine image, in all three modes (`crates/seal/tests/ftps.rs`). vsftpd
+(`require_ssl_reuse`) and ProFTPD (by default) refuse a data connection that does not
+resume the control connection's TLS session; Pure-FTPd requires TLS for logins and data
+(`-Y 3`).
+
+- a listing, from `LIST` (vsftpd) and from `MLSD` (ProFTPD, Pure-FTPd);
+- downloading a 5 MB file, uploading 1.5 MB under a temporary name, renaming it into
+  place and reading it back, making and removing a directory, and deleting a file;
+- explicit TLS, and implicit TLS on port 990 (vsftpd, ProFTPD);
+- TLS 1.3, and TLS 1.2 only (ProFTPD), whose sessions resume differently;
+- a self-signed certificate that says it is a CA, pinned, and refused as a `ca`; a
+  certificate from a CA of the server's own, verified with the host name, and refused
+  against the public roots;
+- a wrong password, a pin of another key, and a file that is not there.
+
+`crates/seal-broker/tests/ftps.rs` tests the rest against a server in the test, which
+requires session reuse as vsftpd does, over TLS 1.3, TLS 1.2 or either: a server that
+offers no TLS, sends more in plaintext after agreeing to `AUTH TLS`, names another
+address in its `PASV` reply, will not protect data connections, or says nothing; paths,
+users and passwords with line ends; an upload the caller abandons; and an FTPS value at
+an HTTP or SSH endpoint. Without Docker, `crates/seal/tests/modes.rs` (`ftps_*`) runs
+operations, refusals and an abandoned upload in all three modes.

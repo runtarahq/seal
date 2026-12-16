@@ -105,6 +105,7 @@ cargo test --release --package seal --test memory --locked -- --ignored --test-t
 cargo test --package seal --test containers --locked -- --ignored
 cargo test --package seal --test postgres --locked -- --ignored
 cargo test --package seal --test ssh --locked -- --ignored
+cargo test --package seal --test ftps --locked -- --ignored
 cargo test --package seal-keys --lib --locked s3::tests -- --ignored
 
 # A nightly toolchain and cargo-fuzz
