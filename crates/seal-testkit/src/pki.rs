@@ -4,7 +4,7 @@ pub use rcgen::DnType;
 
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    KeyUsagePurpose, PublicKeyData,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -17,6 +17,8 @@ pub struct Issued {
     pub key_pem: String,
     /// The certificate, in DER.
     pub cert_der: CertificateDer<'static>,
+    /// Its public key, as a DER `SubjectPublicKeyInfo`: what a pin hashes.
+    pub spki_der: Vec<u8>,
     key_der: Vec<u8>,
 }
 
@@ -92,6 +94,7 @@ impl TestPki {
             cert_pem: cert.pem(),
             key_pem: key.serialize_pem(),
             cert_der: cert.der().clone(),
+            spki_der: key.subject_public_key_info(),
             key_der: key.serialize_der(),
         }
     }
@@ -110,6 +113,7 @@ impl TestPki {
             cert_pem: cert.pem(),
             key_pem: key.serialize_pem(),
             cert_der: cert.der().clone(),
+            spki_der: key.subject_public_key_info(),
             key_der: key.serialize_der(),
         }
     }

@@ -523,6 +523,18 @@ impl SealClient for ScanningClient {
         result
     }
 
+    async fn ftp(
+        &self,
+        request: seal_client::FtpRequest,
+    ) -> Result<seal_client::FtpReply, SealError> {
+        let result = self.inner.ftp(request).await;
+        self.keep(&result);
+        if let Ok(seal_client::FtpReply::Listing(entries)) = &result {
+            self.seen.lock().unwrap().push(format!("{entries:?}"));
+        }
+        result
+    }
+
     async fn info(&self) -> Result<seal_client::Info, SealError> {
         let result = self.inner.info().await;
         self.keep(&result);

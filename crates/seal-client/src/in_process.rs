@@ -14,7 +14,8 @@ use seal_keys::Keyring;
 
 use crate::AdmitRequest;
 use crate::{
-    ConnectRequest, ErrorCode, Info, Mode, PgStream, PresignRequest, PublicKeyInfo, SealClient,
+    ConnectRequest, ErrorCode, FtpDone, FtpEntry, FtpEntryKind, FtpOperation, FtpReply, FtpRequest,
+    FtpStream, FtpTransfer, Info, Mode, PgStream, PresignRequest, PublicKeyInfo, SealClient,
     SealError, SendRequest, SendResponse, SshChannel, SshConnectRequest, SshExec, SshExecRequest,
     SshExit, SshExitFuture, SshStream, StopGuard, VerifyRequest, WrappedKey,
 };
@@ -314,6 +315,95 @@ impl SealClient for InProcessClient {
         }
     }
 
+    async fn ftp(&self, request: FtpRequest) -> Result<FtpReply, SealError> {
+        let operation = broker_operation(request.operation);
+        let transfer = operation.transfers();
+        let upload = matches!(operation, seal_broker::ftps::session::FtpOperation::Put(_));
+        let mut session = self
+            .broker
+            .open_ftp_session(seal_broker::FtpRequest {
+                caller: "in-process".to_owned(),
+                keyset: request.keyset,
+                item: request.item,
+                sealed: presented(request.sealed),
+                plain: request.plain,
+                host: request.host,
+                port: request.port,
+                operation,
+            })
+            .await
+            .map_err(|error| from_broker(&error))?;
+        let opened = session.opened();
+        let (application, seal_end) = tokio::io::duplex(crate::SESSION_BUFFER);
+        // Taken by whichever comes first: the stream dropped unfinished, or everything
+        // dropped. Either stops the session.
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let stop = std::sync::Arc::new(std::sync::Mutex::new(Some(stop)));
+        let (ended, end) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let outcome = session
+                .run(seal_end, async move {
+                    let _ = stopped.await;
+                })
+                .await
+                .map_err(|error| from_broker(&error));
+            let _ = ended.send(outcome);
+        });
+        let stopper = move || {
+            if let Some(stop) = stop.lock().ok().and_then(|mut stop| stop.take()) {
+                let _ = stop.send(());
+            }
+        };
+        if !transfer {
+            // The application has nothing to drop until this returns.
+            let outcome = end.await.unwrap_or_else(|_| {
+                Err(SealError::new(
+                    ErrorCode::Internal,
+                    "the session ended unanswered",
+                ))
+            })?;
+            drop(application);
+            drop(stopper);
+            return Ok(match outcome {
+                seal_broker::ftps::session::FtpOutcome::Done => FtpReply::Done,
+                seal_broker::ftps::session::FtpOutcome::Listing(entries) => {
+                    FtpReply::Listing(entries.into_iter().map(client_entry).collect())
+                }
+            });
+        }
+        let (completed, done) = tokio::sync::oneshot::channel();
+        let guard = StopGuard::new(stopper.clone());
+        let mut done = FtpDone::new(done, std::sync::Arc::clone(&guard));
+        tokio::spawn(async move {
+            let outcome = end.await.unwrap_or_else(|_| {
+                Err(SealError::new(
+                    ErrorCode::Internal,
+                    "the session ended unanswered",
+                ))
+            });
+            let _ = completed.send(outcome.map(|_| ()));
+        });
+        // As over gRPC, a transfer is handed on only once the server has taken it.
+        if opened.await.is_ok() {
+            let abandon: Option<Box<dyn FnOnce() + Send + Sync>> = if upload {
+                Some(Box::new(stopper))
+            } else {
+                None
+            };
+            return Ok(FtpReply::Transfer(FtpTransfer {
+                stream: FtpStream::new(application, abandon, guard),
+                done,
+            }));
+        }
+        match (&mut done).await {
+            Err(error) => Err(error),
+            Ok(()) => Err(SealError::new(
+                ErrorCode::Internal,
+                "the transfer ended before it started",
+            )),
+        }
+    }
+
     async fn info(&self) -> Result<Info, SealError> {
         Ok(Info {
             mode: Mode::InProcess.as_str().to_owned(),
@@ -384,4 +474,32 @@ fn presented(
             (name, presented)
         })
         .collect()
+}
+
+fn broker_operation(operation: FtpOperation) -> seal_broker::ftps::session::FtpOperation {
+    use seal_broker::ftps::session::FtpOperation as Broker;
+    match operation {
+        FtpOperation::List(path) => Broker::List(path),
+        FtpOperation::Get(path) => Broker::Get(path),
+        FtpOperation::Put(path) => Broker::Put(path),
+        FtpOperation::Delete(path) => Broker::Delete(path),
+        FtpOperation::Rename { from, to } => Broker::Rename { from, to },
+        FtpOperation::Mkdir(path) => Broker::Mkdir(path),
+        FtpOperation::Rmdir(path) => Broker::Rmdir(path),
+    }
+}
+
+fn client_entry(entry: seal_broker::ftps::listing::FtpEntry) -> FtpEntry {
+    use seal_broker::ftps::listing::FtpEntryKind as Broker;
+    FtpEntry {
+        name: entry.name,
+        kind: match entry.kind {
+            Broker::File => FtpEntryKind::File,
+            Broker::Directory => FtpEntryKind::Directory,
+            Broker::Link => FtpEntryKind::Link,
+            Broker::Other => FtpEntryKind::Other,
+        },
+        size: entry.size,
+        modified: entry.modified,
+    }
 }

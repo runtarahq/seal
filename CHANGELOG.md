@@ -28,6 +28,12 @@ GitHub Security Advisories.
   audit records have `to`, a rename's new path. The limit `limits.ftps_max_session`
   (8 hours by default), and the error codes `FTP_AUTH_FAILED` and `FTP_REFUSED`, whose
   detail has the server's reply code but never its text.
+- `rpc Ftp` in `seal.v1` and `SealClient::ftp`, which does one FTPS operation: a listing
+  or a change comes back when it is done, a download or an upload as an `FtpTransfer`,
+  a stream and a `done` future, as soon as the server has taken it. An upload ends with
+  an explicit `end` message; a stream that ends without one, or an `FtpStream` dropped
+  without being shut down, abandons the upload, which the server then does not take as
+  complete. It needs the `connect` operation. See [`docs/ftps.md`](docs/ftps.md).
 
 ## [0.4.0]
 

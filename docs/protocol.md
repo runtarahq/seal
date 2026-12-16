@@ -69,6 +69,8 @@ the same code.
 | `PG_AUTH_FAILED` | A Postgres login failed | No |
 | `SSH_HOST_KEY` | An SSH server did not prove it holds any of the rule's pinned host keys, so nothing was sent to it: the server's key changed, or something is in its place | No |
 | `SSH_AUTH_FAILED` | An SSH login failed, or an RSA key's server takes only SHA-1 signatures | No |
+| `FTP_AUTH_FAILED` | An FTP login failed. The message ends with the server's reply code, such as 530 | No |
+| `FTP_REFUSED` | An FTP server refused an operation, such as a file that is not there or a directory that is not empty. The message ends with the server's reply code, such as 550, and never has the server's text | No |
 | `LIMIT_EXCEEDED` | A rate or concurrency limit was reached | Yes |
 | `INTAKE_STALE` | An intake envelope is past its `not_after`, or a policy is not the one it names for a field. Not as it is: make a new offer and have the secret sealed again | No |
 | `INTAKE_INVALID` | An intake envelope's secret is not an object of fields, a field that is not optional is absent, or one does not fit in a value | No |
@@ -192,3 +194,46 @@ opened, such as the idle timeout or the session's limit, ends the stream with a
 A caller that resets the call before a command ends, or stops taking the reply, has
 gone away: seal sends the command `TERM`, closes the channel, and records the session
 as `cancelled`.
+
+## `Ftp`
+
+One operation on an FTPS server ([`ftps.md`](ftps.md)). The first message is an
+`FtpHead`: the keyset, item, sealed and plain fields, `items` for shared values, the
+server's host and port as in `ConnectHead`, the `operation`, its `path`, and for a
+rename only, the new path in `to`. A path is at most 1024 bytes and has no line end or
+NUL; a listing's may be empty, for the directory the user logs in to, and may not start
+with `-`. It needs the `connect` operation, and is audited as `ftp`, with the operation
+as the method.
+
+| `operation` | Does | Reply |
+|---|---|---|
+| `FTP_OPERATION_LIST` | Lists a directory, with `MLSD` where the server offers it and `LIST` otherwise | `entries`, in one or more messages, then `done` |
+| `FTP_OPERATION_GET` | Downloads a file | `data`, then `done` |
+| `FTP_OPERATION_PUT` | Uploads a file, replacing any that is there | `done` |
+| `FTP_OPERATION_DELETE` | Deletes a file | `done` |
+| `FTP_OPERATION_RENAME` | Renames `path` to `to` | `done` |
+| `FTP_OPERATION_MKDIR` | Makes a directory | `done` |
+| `FTP_OPERATION_RMDIR` | Removes an empty directory | `done` |
+
+seal answers only once the server has taken the operation: it has checked the caller,
+opened the values and checked the policy, connected, verified the server's certificate,
+logged in, and had the server start the transfer or listing, or make the change. Any
+refusal or failure up to then is a status, with no messages, such as `UPSTREAM_TLS`,
+`FTP_AUTH_FAILED` or `FTP_REFUSED`.
+
+For an upload, the caller's `data` messages are then the file, and one `end` message
+ends it. seal answers with `done` once the server confirms it has all of it. A stream
+that ends without `end`, or a call that is reset, has abandoned the upload: seal cuts
+the data connection off without ending it, the server does not take the file as
+complete, and the session is recorded as `cancelled`. A file abandoned part-way may be
+left on the server, as with any FTP client: upload under a temporary name and rename it
+after `done`.
+
+For a download, `data` is the file. `done` comes after all of it, once the server
+confirms it sent all of it; a reply that ends without `done` is a file that may be cut
+off, and ends with a `Trailer` naming the code. A caller that resets the call or stops
+taking the reply abandons the download.
+
+An entry has its `name`, its `kind`, and where the server says, its `size` and
+`modified` time in seconds since the Unix epoch. `modified` comes from `MLSD` only:
+`LIST` leaves out the year or the time zone.

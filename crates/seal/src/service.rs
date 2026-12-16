@@ -13,10 +13,12 @@ use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
 use seal_broker::audit::{AuditRecord, AuditSink, Outcome};
 use seal_broker::client::RequestBody;
+use seal_broker::ftps::listing::{FtpEntry, FtpEntryKind};
+use seal_broker::ftps::session::{FtpOperation, FtpOutcome, FtpSession};
 use seal_broker::ssh::session::{SshChannel, SshExit, SshSession};
 use seal_broker::{
-    AdmitOutput, Broker, BrokerError, ConnectRequest, ErrorCode, Presented, SendRequest,
-    SshConnectRequest, VerifyRequest,
+    AdmitOutput, Broker, BrokerError, ConnectRequest, ErrorCode, FtpRequest, Presented,
+    SendRequest, SshConnectRequest, VerifyRequest,
 };
 use seal_format::{Envelope, FieldName, ItemId, KeysetId, Policy};
 use seal_keys::{KeyError, Keyring};
@@ -28,6 +30,7 @@ use seal_proto::v1::{
     VerifyReply, WrappedKeyReply, connect_in, connect_out, connect_ssh_in, connect_ssh_out,
     send_in, send_out, ssh_exit, verify_in,
 };
+use seal_proto::v1::{FtpDone, FtpEntries, FtpIn, FtpOut, ftp_in, ftp_out};
 use seal_proto::{ERROR_CODE_METADATA, MAX_BODY_CHUNK};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status, Streaming};
@@ -544,6 +547,10 @@ fn presented(
 type SendStream = Pin<Box<dyn Stream<Item = Result<SendOut, Status>> + Send>>;
 type ConnectStream = Pin<Box<dyn Stream<Item = Result<ConnectOut, Status>> + Send>>;
 type ConnectSshStream = Pin<Box<dyn Stream<Item = Result<ConnectSshOut, Status>> + Send>>;
+type FtpStream = Pin<Box<dyn Stream<Item = Result<FtpOut, Status>> + Send>>;
+
+/// The most entries one `FtpEntries` message carries.
+const ENTRIES_PER_MESSAGE: usize = 1000;
 
 /// A response as the stream's messages: the head, the body in pieces, and a trailer if
 /// the body fails.
@@ -838,6 +845,155 @@ fn ssh_stream(
     }))
 }
 
+/// Runs an FTPS session with the caller's messages as an upload's file and a
+/// download's file as messages, then a listing's entries and `done`. A failure after
+/// the server took the operation ends the stream with a trailer, and is also sent on
+/// `failed`, for a caller still waiting for it to be taken.
+///
+/// An upload's file ends with an `end` message. A caller whose stream ends without one,
+/// fails, or who stops taking the reply, has gone away, and abandons a transfer: an
+/// upload is cut off, and not completed.
+fn ftp_stream(
+    session: FtpSession,
+    upload: bool,
+    mut inbound: Streaming<FtpIn>,
+    permit: OwnedSemaphorePermit,
+    failed: tokio::sync::oneshot::Sender<BrokerError>,
+) -> FtpStream {
+    use tokio::io::AsyncWriteExt;
+    const CHUNK: usize = 64 * 1024;
+    let (seal_end, bridge) = tokio::io::duplex(CHUNK);
+    let (from_session, mut to_session) = tokio::io::split(bridge);
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<FtpOut, Status>>(4);
+    let gone = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn(async move {
+        let _permit = permit;
+        let caller_gone = Arc::clone(&gone);
+        let pump_in = tokio::spawn(async move {
+            loop {
+                match inbound.message().await {
+                    Ok(Some(FtpIn {
+                        f: Some(ftp_in::F::Data(data)),
+                    })) => {
+                        if to_session.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                    // The end of an upload's file.
+                    Ok(Some(FtpIn {
+                        f: Some(ftp_in::F::End(_)),
+                    })) => break,
+                    // A head after the first is ignored.
+                    Ok(Some(_)) => {}
+                    // Only a download, a listing or a change has nothing more to say.
+                    Ok(None) if !upload => break,
+                    // Said before the end of the file, so that the session takes the
+                    // end for the caller going away.
+                    Ok(None) | Err(_) => {
+                        caller_gone.notify_one();
+                        break;
+                    }
+                }
+            }
+            let _ = to_session.shutdown().await;
+        });
+        let stopped = {
+            let sender = sender.clone();
+            async move {
+                tokio::select! {
+                    () = gone.notified() => {}
+                    () = sender.closed() => {}
+                }
+            }
+        };
+        let data = |bytes| FtpOut {
+            f: Some(ftp_out::F::Data(bytes)),
+        };
+        let (result, ()) = tokio::join!(
+            session.run(seal_end, stopped),
+            pump_out(from_session, sender.clone(), data)
+        );
+        pump_in.abort();
+        let entries = match result {
+            Ok(FtpOutcome::Done) => Vec::new(),
+            Ok(FtpOutcome::Listing(entries)) => entries,
+            Err(error) => {
+                let trailer = Trailer {
+                    code: seal_proto::v1::ErrorCode::from_str_name(error.code().as_str())
+                        .map_or(0, |code| code as i32),
+                    detail: error.detail().to_owned(),
+                };
+                let _ = failed.send(error);
+                let _ = sender
+                    .send(Ok(FtpOut {
+                        f: Some(ftp_out::F::Trailer(trailer)),
+                    }))
+                    .await;
+                return;
+            }
+        };
+        for chunk in entries.chunks(ENTRIES_PER_MESSAGE) {
+            let message = FtpOut {
+                f: Some(ftp_out::F::Entries(FtpEntries {
+                    entries: chunk.iter().map(wire_entry).collect(),
+                })),
+            };
+            if sender.send(Ok(message)).await.is_err() {
+                return;
+            }
+        }
+        let _ = sender
+            .send(Ok(FtpOut {
+                f: Some(ftp_out::F::Done(FtpDone {})),
+            }))
+            .await;
+    });
+    Box::pin(stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    }))
+}
+
+fn wire_entry(entry: &FtpEntry) -> seal_proto::v1::FtpEntry {
+    let kind = match entry.kind {
+        FtpEntryKind::File => seal_proto::v1::FtpEntryKind::File,
+        FtpEntryKind::Directory => seal_proto::v1::FtpEntryKind::Directory,
+        FtpEntryKind::Link => seal_proto::v1::FtpEntryKind::Link,
+        FtpEntryKind::Other => seal_proto::v1::FtpEntryKind::Other,
+    };
+    seal_proto::v1::FtpEntry {
+        name: entry.name.clone(),
+        kind: kind as i32,
+        size: entry.size,
+        modified: entry.modified,
+    }
+}
+
+/// The operation a head names.
+fn ftp_operation(head: &seal_proto::v1::FtpHead) -> Result<FtpOperation, Status> {
+    use seal_proto::v1::FtpOperation as Wire;
+    let path = head.path.clone();
+    let operation = match Wire::try_from(head.operation) {
+        Ok(Wire::List) => FtpOperation::List(path),
+        Ok(Wire::Get) => FtpOperation::Get(path),
+        Ok(Wire::Put) => FtpOperation::Put(path),
+        Ok(Wire::Delete) => FtpOperation::Delete(path),
+        Ok(Wire::Mkdir) => FtpOperation::Mkdir(path),
+        Ok(Wire::Rmdir) => FtpOperation::Rmdir(path),
+        Ok(Wire::Rename) => {
+            return Ok(FtpOperation::Rename {
+                from: path,
+                to: head.to.clone(),
+            });
+        }
+        _ => return Err(bad("the operation is not one seal does")),
+    };
+    if head.to.is_empty() {
+        Ok(operation)
+    } else {
+        Err(bad("only a rename has a new path"))
+    }
+}
+
 /// Sends what a session writes as messages, until it ends or the caller goes.
 async fn pump_out<R, Out>(
     mut reader: R,
@@ -869,6 +1025,7 @@ impl Seal for Service {
     type SendStream = SendStream;
     type ConnectStream = ConnectStream;
     type ConnectSshStream = ConnectSshStream;
+    type FtpStream = FtpStream;
 
     async fn send(
         &self,
@@ -1101,6 +1258,84 @@ impl Seal for Service {
         let opened = session.opened();
         let (failed, early) = tokio::sync::oneshot::channel::<BrokerError>();
         let stream = ssh_stream(session, command, inbound, permit, failed);
+        if opened.await.is_ok() {
+            return Ok(Response::new(stream));
+        }
+        Err(match early.await {
+            Ok(error) => broker_status(&error),
+            Err(_) => refusal(ErrorCode::Internal, "the session ended before it opened"),
+        })
+    }
+
+    async fn ftp(&self, request: Request<Streaming<FtpIn>>) -> Result<Response<FtpStream>, Status> {
+        let caller = self.caller(&request)?;
+        let permit = Arc::clone(&self.streams)
+            .try_acquire_owned()
+            .map_err(|_| refusal(ErrorCode::LimitExceeded, "too many streams"))?;
+        if !self.per_caller.allow(&caller.name) {
+            return Err(refusal(ErrorCode::LimitExceeded, "over the caller's rate"));
+        }
+        let mut inbound = request.into_inner();
+        let head = match self.first(&mut inbound).await? {
+            Some(FtpIn {
+                f: Some(ftp_in::F::Head(head)),
+            }) => head,
+            _ => return Err(bad("the first message must be the head")),
+        };
+        let operation = ftp_operation(&head)?;
+        let upload = matches!(operation, FtpOperation::Put(_));
+        let keyset = KeysetId::new(head.keyset).map_err(|_| bad("the keyset is not valid"))?;
+        // An FTPS session is a connection, as an SSH session is.
+        self.allowed(Operation::Connect, &caller, &keyset)?;
+        if !caller.may_use(&keyset) {
+            return Err(self.denied(
+                "ftp",
+                &caller,
+                keyset.as_str(),
+                "the caller may not use this keyset",
+            ));
+        }
+        if !self.per_keyset.allow(&keyset) {
+            return Err(refusal(ErrorCode::LimitExceeded, "over the keyset's rate"));
+        }
+        let sealed = presented(head.sealed, head.items)?;
+        if sealed
+            .values()
+            .any(|value| !caller.may_use(value.envelope.keyset()))
+        {
+            return Err(self.denied(
+                "ftp",
+                &caller,
+                keyset.as_str(),
+                "the caller may not use a value's keyset",
+            ));
+        }
+        self.charge_value_keysets(
+            &keyset,
+            sealed.values().map(|value| value.envelope.keyset()),
+        )?;
+        let request = FtpRequest {
+            caller: caller.name,
+            keyset,
+            item: ItemId::new(head.item).map_err(|_| bad("the item is not valid"))?,
+            sealed,
+            plain: named(head.plain, Ok)?,
+            host: head.host,
+            port: u16::try_from(head.port).map_err(|_| bad("the port is not valid"))?,
+            operation,
+        };
+        // Refusals that need no network come back as a status, before any message.
+        let mut session = self
+            .broker
+            .open_ftp_session(request)
+            .await
+            .map_err(|error| broker_status(&error))?;
+        // The reply starts only once the server has taken the operation, so that a
+        // certificate that does not match, a login it refuses, or a file it does not
+        // have is a status with its code. The session's timeouts bound the wait.
+        let opened = session.opened();
+        let (failed, early) = tokio::sync::oneshot::channel::<BrokerError>();
+        let stream = ftp_stream(session, upload, inbound, permit, failed);
         if opened.await.is_ok() {
             return Ok(Response::new(stream));
         }

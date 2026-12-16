@@ -26,46 +26,9 @@ const USER: &str = "ingest";
 const PASSWORD: &str = "correct horse";
 
 fn pin(certificate: &Issued) -> String {
-    let parsed = webpki_spki(&certificate.cert_der);
-    SpkiPin::of_public_key(&parsed).as_str().to_owned()
-}
-
-/// The DER `SubjectPublicKeyInfo` of a certificate: the second element of its
-/// `TBSCertificate` after the version, serial, signature algorithm, issuer and validity.
-fn webpki_spki(der: &[u8]) -> Vec<u8> {
-    fn element(input: &[u8]) -> (&[u8], &[u8]) {
-        // Tag, then a short or long length.
-        let (length, header) = match input[1] {
-            short if short < 0x80 => (short as usize, 2),
-            long => {
-                let count = (long & 0x7f) as usize;
-                let length = input[2..2 + count]
-                    .iter()
-                    .fold(0_usize, |total, byte| (total << 8) | *byte as usize);
-                (length, 2 + count)
-            }
-        };
-        (&input[..header + length], &input[header + length..])
-    }
-    fn contents(input: &[u8]) -> &[u8] {
-        let header = if input[1] < 0x80 {
-            2
-        } else {
-            2 + (input[1] & 0x7f) as usize
-        };
-        &input[header..]
-    }
-    let certificate = contents(element(der).0);
-    let tbs = contents(element(certificate).0);
-    let mut rest = tbs;
-    // An explicit version, then serial, signature, issuer, validity, subject.
-    if rest[0] == 0xa0 {
-        rest = element(rest).1;
-    }
-    for _ in 0..5 {
-        rest = element(rest).1;
-    }
-    element(rest).0.to_vec()
+    SpkiPin::of_public_key(&certificate.spki_der)
+        .as_str()
+        .to_owned()
 }
 
 struct Server {

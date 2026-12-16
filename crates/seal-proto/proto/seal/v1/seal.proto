@@ -15,6 +15,13 @@ service Seal {
   // that channel's bytes. A command's reply also has its error output, and ends with
   // how it exited; any reply ends with a trailer on failure, as for Connect.
   rpc ConnectSsh(stream ConnectSshIn) returns (stream ConnectSshOut);
+  // One operation on an FTPS server using a sealed password: a listing, a download, an
+  // upload, or a change such as a rename. The first message is the head; for an
+  // upload, data messages then carry the file, and an end message ends it. seal
+  // answers once the server has taken the operation: a download's data, or a listing's
+  // entries, then done. A refusal before that is a status, and a failure after it a
+  // trailer, as for ConnectSsh.
+  rpc Ftp(stream FtpIn) returns (stream FtpOut);
   // Whether a message's authentication code was made with a sealed secret, such as a
   // webhook's signature. The first message is the head, then message chunks, then an
   // end. The code is never computed for the caller.
@@ -175,6 +182,93 @@ message SshExit {
   }
 }
 
+message FtpIn {
+  oneof f {
+    FtpHead head = 1;
+    // For an upload: the file.
+    bytes data = 2;
+    // For an upload: the file is complete. A stream that ends without it, or is reset,
+    // has abandoned the upload, which seal cuts off rather than completes.
+    FtpEnd end = 3;
+  }
+}
+
+message FtpEnd {}
+
+message FtpHead {
+  string keyset = 1;
+  string item = 2;
+  map<string, string> sealed = 3;
+  map<string, string> plain = 4;
+  string host = 5;
+  uint32 port = 6;
+  // Field name to item, for a shared value from another record, as in SendHead.
+  map<string, string> items = 7;
+  FtpOperation operation = 8;
+  // The file or directory, at most 1024 bytes, with no line end. For a listing, empty
+  // for the directory the user logs in to.
+  string path = 9;
+  // A rename's new path. Empty for any other operation.
+  string to = 10;
+}
+
+// What an FTPS session does.
+enum FtpOperation {
+  FTP_OPERATION_UNSPECIFIED = 0;
+  // Lists a directory.
+  FTP_OPERATION_LIST = 1;
+  // Downloads a file.
+  FTP_OPERATION_GET = 2;
+  // Uploads a file, replacing any that is there.
+  FTP_OPERATION_PUT = 3;
+  // Deletes a file.
+  FTP_OPERATION_DELETE = 4;
+  // Renames a file or directory.
+  FTP_OPERATION_RENAME = 5;
+  // Makes a directory.
+  FTP_OPERATION_MKDIR = 6;
+  // Removes an empty directory.
+  FTP_OPERATION_RMDIR = 7;
+}
+
+message FtpOut {
+  oneof f {
+    // A download's file.
+    bytes data = 1;
+    Trailer trailer = 2;
+    // Some of a listing's entries; a listing may take several messages.
+    FtpEntries entries = 3;
+    // The operation is done: a transfer completed, as the server confirmed, or a
+    // change made. The last message of a reply that succeeds.
+    FtpDone done = 4;
+  }
+}
+
+message FtpEntries {
+  repeated FtpEntry entries = 1;
+}
+
+message FtpEntry {
+  // The name, without the directory.
+  string name = 1;
+  FtpEntryKind kind = 2;
+  // The size in bytes, where the server says.
+  optional uint64 size = 3;
+  // When it last changed, in seconds since the Unix epoch, where the server's listing
+  // says unambiguously: with MLSD only.
+  optional uint64 modified = 4;
+}
+
+enum FtpEntryKind {
+  FTP_ENTRY_KIND_UNSPECIFIED = 0;
+  FTP_ENTRY_KIND_FILE = 1;
+  FTP_ENTRY_KIND_DIRECTORY = 2;
+  FTP_ENTRY_KIND_LINK = 3;
+  FTP_ENTRY_KIND_OTHER = 4;
+}
+
+message FtpDone {}
+
 message VerifyIn {
   oneof f {
     VerifyHead head = 1;
@@ -306,4 +400,6 @@ enum ErrorCode {
   INTAKE_INVALID = 20;
   SSH_HOST_KEY = 21;
   SSH_AUTH_FAILED = 22;
+  FTP_AUTH_FAILED = 23;
+  FTP_REFUSED = 24;
 }

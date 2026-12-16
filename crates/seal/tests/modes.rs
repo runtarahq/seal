@@ -1048,3 +1048,203 @@ async fn the_harness_finds_a_leaked_secret() {
     )
     .unwrap();
 }
+
+// FTPS.
+
+const FTP_USER: &str = "ingest";
+const FTP_PASSWORD: &str = "SEALCANARY-ftp-password";
+
+struct Ftps {
+    mock: seal_testkit::mock_ftps::MockFtps,
+    pin: String,
+}
+
+async fn ftps_server() -> Ftps {
+    let certificate = seal_testkit::pki::TestPki::self_signed(&[HOST]);
+    let pin = seal_format::policy::SpkiPin::of_public_key(&certificate.spki_der)
+        .as_str()
+        .to_owned();
+    let mut setup = seal_testkit::mock_ftps::Setup::new(certificate, FTP_USER, FTP_PASSWORD);
+    setup
+        .files
+        .insert("files/report.csv".to_owned(), b"id,total\n1,42\n".to_vec());
+    Ftps {
+        mock: seal_testkit::mock_ftps::MockFtps::start(setup).await,
+        pin,
+    }
+}
+
+impl Ftps {
+    fn policy(&self) -> Policy {
+        policy(&json!({ "rules": [{
+            "destination": {
+                "scheme": "ftps", "host": HOST, "port": self.mock.port,
+                "user": { "literal": FTP_USER },
+                "tls": { "pin": [self.pin] },
+            },
+            "allow_private_destination": true,
+            "inject": { "ftp_password": {} },
+        }] }))
+    }
+
+    fn request(
+        &self,
+        value: &seal_format::Envelope,
+        operation: seal_client::FtpOperation,
+    ) -> seal_client::FtpRequest {
+        seal_client::FtpRequest {
+            keyset: keyset(),
+            item: item(),
+            sealed: std::collections::BTreeMap::from([(field("password"), value.clone().into())]),
+            plain: std::collections::BTreeMap::new(),
+            host: HOST.to_owned(),
+            port: self.mock.port,
+            operation,
+        }
+    }
+}
+
+fn transfer(reply: seal_client::FtpReply) -> seal_client::FtpTransfer {
+    match reply {
+        seal_client::FtpReply::Transfer(transfer) => transfer,
+        other => panic!("not a transfer: {other:?}"),
+    }
+}
+
+/// The records of FTPS sessions.
+async fn ftp_records(instance: &Instance, count: usize) -> Vec<Value> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let records: Vec<Value> = instance
+            .setup
+            .audit_records()
+            .into_iter()
+            .filter(|record| record["op"] == "ftp")
+            .collect();
+        if records.len() >= count || std::time::Instant::now() >= deadline {
+            return records;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+mode_matrix! {
+    ftps_operations_work_through_seal => |mode: Mode| async move {
+        use seal_client::{FtpEntryKind, FtpOperation, FtpReply};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = ftps_server().await;
+        let instance = start(mode, Options::default(), &[]).await;
+        let value = instance.setup.seal("password", FTP_PASSWORD.as_bytes(), &server.policy()).await;
+
+        // An upload, as an application should: under a temporary name, renamed once
+        // seal says the server took all of it.
+        let file: Vec<u8> = (0..2_500_000_u32).map(|index| (index % 253) as u8).collect();
+        let mut upload = transfer(
+            instance.client.ftp(server.request(&value, FtpOperation::Put("files/upload.part".to_owned()))).await.unwrap(),
+        );
+        upload.stream.write_all(&file).await.unwrap();
+        upload.stream.shutdown().await.unwrap();
+        upload.done.await.unwrap();
+        let renamed = instance.client.ftp(server.request(&value, FtpOperation::Rename {
+            from: "files/upload.part".to_owned(),
+            to: "files/upload.bin".to_owned(),
+        })).await.unwrap();
+        assert!(matches!(renamed, FtpReply::Done));
+        assert_eq!(server.mock.file("files/upload.bin").unwrap(), file);
+
+        let mut download = transfer(
+            instance.client.ftp(server.request(&value, FtpOperation::Get("files/upload.bin".to_owned()))).await.unwrap(),
+        );
+        let mut back = Vec::new();
+        download.stream.read_to_end(&mut back).await.unwrap();
+        download.done.await.unwrap();
+        assert_eq!(back, file);
+
+        let FtpReply::Listing(entries) = instance.client.ftp(server.request(&value, FtpOperation::List("files".to_owned()))).await.unwrap() else {
+            panic!("not a listing");
+        };
+        let names: Vec<(&str, FtpEntryKind, Option<u64>)> = entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.kind, entry.size))
+            .collect();
+        assert_eq!(names, [
+            ("report.csv", FtpEntryKind::File, Some(14)),
+            ("upload.bin", FtpEntryKind::File, Some(2_500_000)),
+        ]);
+        for operation in [
+            FtpOperation::Mkdir("archive".to_owned()),
+            FtpOperation::Rmdir("archive".to_owned()),
+            FtpOperation::Delete("files/upload.bin".to_owned()),
+        ] {
+            assert!(matches!(instance.client.ftp(server.request(&value, operation)).await.unwrap(), FtpReply::Done));
+        }
+        assert!(server.mock.file("files/upload.bin").is_none());
+        server.mock.seen(|seen| assert!(seen.resumed.iter().all(|resumed| *resumed)));
+
+        let records = ftp_records(&instance, 9).await;
+        let operations: Vec<(&str, &str)> = records
+            .iter()
+            .map(|record| (record["method"].as_str().unwrap(), record["outcome"].as_str().unwrap()))
+            .collect();
+        assert_eq!(operations, [
+            ("put", "started"), ("put", "ok"), ("rename", "ok"),
+            ("get", "started"), ("get", "ok"), ("list", "ok"),
+            ("mkdir", "ok"), ("rmdir", "ok"), ("delete", "ok"),
+        ]);
+        assert_eq!(records[1]["bytes_in"], 2_500_000);
+        assert_eq!(records[2]["to"], "files/upload.bin");
+    };
+
+    ftps_refusals_come_back_with_their_codes => |mode: Mode| async move {
+        use seal_client::FtpOperation;
+        let server = ftps_server().await;
+        let instance = start(mode, Options::default(), &[]).await;
+        let value = instance.setup.seal("password", FTP_PASSWORD.as_bytes(), &server.policy()).await;
+        let error = instance.client.ftp(server.request(&value, FtpOperation::Get("missing".to_owned()))).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::FtpRefused, "{error}");
+        assert!(error.detail.ends_with("550"), "{error}");
+        let error = instance.client.ftp(server.request(&value, FtpOperation::Delete("missing".to_owned()))).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::FtpRefused);
+
+        let wrong = instance.setup.seal("password", b"SEALCANARY-not-the-ftp-password", &server.policy()).await;
+        let error = instance.client.ftp(server.request(&wrong, FtpOperation::List(String::new()))).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::FtpAuthFailed);
+
+        let other = seal_testkit::pki::TestPki::self_signed(&[HOST]);
+        let mut pinned_elsewhere = server.policy();
+        if let seal_format::policy::Destination::Ftps { tls, .. } = &mut pinned_elsewhere.rules[0].destination {
+            *tls = seal_format::policy::FtpsTls::Pin(vec![seal_format::policy::SpkiPin::of_public_key(&other.spki_der)]);
+        }
+        let elsewhere = instance.setup.seal("password", FTP_PASSWORD.as_bytes(), &pinned_elsewhere).await;
+        let error = instance.client.ftp(server.request(&elsewhere, FtpOperation::List(String::new()))).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::UpstreamTls);
+
+        let error = instance.client.ftp(server.request(&value, FtpOperation::Get("a\r\nDELE files/report.csv".to_owned()))).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(server.mock.file("files/report.csv").is_some());
+        // The password went only where it belongs, and once per login.
+        server.mock.seen(|seen| {
+            assert!(seen.passwords.iter().all(|password| password.starts_with("SEALCANARY")));
+        });
+    };
+
+    an_ftps_upload_the_application_drops_unfinished_is_not_completed => |mode: Mode| async move {
+        use seal_client::FtpOperation;
+        use tokio::io::AsyncWriteExt;
+        let server = ftps_server().await;
+        let instance = start(mode, Options::default(), &[]).await;
+        let value = instance.setup.seal("password", FTP_PASSWORD.as_bytes(), &server.policy()).await;
+        let mut upload = transfer(
+            instance.client.ftp(server.request(&value, FtpOperation::Put("files/partial.bin".to_owned()))).await.unwrap(),
+        );
+        upload.stream.write_all(&[1; 200_000]).await.unwrap();
+        // Dropped without being shut down: abandoned, not ended.
+        drop(upload.stream);
+        let error = upload.done.await.unwrap_err();
+        assert_ne!(error.code, ErrorCode::FtpRefused, "{error}");
+        let records = ftp_records(&instance, 2).await;
+        assert_eq!(records[1]["outcome"], "cancelled", "{records:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(server.mock.file("files/partial.bin").is_none());
+    };
+}

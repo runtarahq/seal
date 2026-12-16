@@ -84,6 +84,11 @@ pub enum ErrorCode {
     SshHostKey,
     /// An SSH login failed.
     SshAuthFailed,
+    /// An FTP login failed.
+    FtpAuthFailed,
+    /// An FTP server refused an operation, such as a file that is not there. The detail
+    /// ends with the server's reply code, such as 550.
+    FtpRefused,
     /// seal could not be reached, or did not say why.
     Transport,
 }
@@ -112,6 +117,8 @@ impl ErrorCode {
         ("INTAKE_INVALID", Self::IntakeInvalid),
         ("SSH_HOST_KEY", Self::SshHostKey),
         ("SSH_AUTH_FAILED", Self::SshAuthFailed),
+        ("FTP_AUTH_FAILED", Self::FtpAuthFailed),
+        ("FTP_REFUSED", Self::FtpRefused),
         ("TRANSPORT", Self::Transport),
     ];
 
@@ -517,6 +524,233 @@ session_stream! {
     SshStream
 }
 
+/// What an FTPS session does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FtpOperation {
+    /// Lists a directory; empty for the one the user logs in to.
+    List(String),
+    /// Downloads a file.
+    Get(String),
+    /// Uploads a file, replacing any that is there.
+    Put(String),
+    /// Deletes a file.
+    Delete(String),
+    /// Renames a file or directory.
+    Rename {
+        /// Its path.
+        from: String,
+        /// Its new path.
+        to: String,
+    },
+    /// Makes a directory.
+    Mkdir(String),
+    /// Removes an empty directory.
+    Rmdir(String),
+}
+
+/// One operation on an FTPS server through seal. It holds no credentials.
+pub struct FtpRequest {
+    /// The keyset the values are sealed to.
+    pub keyset: KeysetId,
+    /// The record the values belong to.
+    pub item: ItemId,
+    /// The sealed values, by field name: the password.
+    pub sealed: BTreeMap<FieldName, SealedValue>,
+    /// Plain parts of a credential, by field name: the user, where the policy takes it
+    /// from a field.
+    pub plain: BTreeMap<FieldName, String>,
+    /// The server's host, as the policy names it.
+    pub host: String,
+    /// The server's port.
+    pub port: u16,
+    /// What to do. Each path is at most 1024 bytes, with no line end, and is written
+    /// into seal's audit record.
+    pub operation: FtpOperation,
+}
+
+/// What an entry of a directory is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FtpEntryKind {
+    /// A file.
+    File,
+    /// A directory.
+    Directory,
+    /// A symbolic link.
+    Link,
+    /// Anything else the server lists.
+    Other,
+}
+
+/// One entry of a directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FtpEntry {
+    /// Its name, without the directory.
+    pub name: String,
+    /// What it is.
+    pub kind: FtpEntryKind,
+    /// Its size in bytes, where the server says.
+    pub size: Option<u64>,
+    /// When it last changed, in seconds since the Unix epoch, where the server's
+    /// listing says so unambiguously: from servers that offer `MLSD`.
+    pub modified: Option<u64>,
+}
+
+/// What an FTPS operation came to.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum FtpReply {
+    /// A change was made: a delete, a rename, or a directory made or removed.
+    Done,
+    /// A listing's entries.
+    Listing(Vec<FtpEntry>),
+    /// A download or an upload, under way.
+    Transfer(FtpTransfer),
+}
+
+/// A download or an upload through seal.
+///
+/// A download's file is read from `stream` to its end; `done` then says whether the
+/// server sent all of it. An upload's file is written to `stream`, and shutting the
+/// stream down ends it; `done` then says whether the server took all of it. Dropping
+/// an upload's stream without shutting it down abandons the upload: seal cuts it off,
+/// the server does not take it as complete, and `done` is an error. Dropping `stream`
+/// and `done` both before the transfer ends abandons it too.
+///
+/// A file abandoned part-way may be left on the server, as with any FTP client: upload
+/// under a temporary name and rename it once `done` says the upload completed.
+#[derive(Debug)]
+pub struct FtpTransfer {
+    /// The file.
+    pub stream: FtpStream,
+    /// Whether the transfer completed, once it has ended.
+    pub done: FtpDone,
+}
+
+/// A file being transferred through seal: a download's to read, or an upload's to
+/// write.
+pub struct FtpStream {
+    inner: tokio::io::DuplexStream,
+    /// Called if the stream is dropped without being shut down: an upload's abandoning.
+    abandon: Option<Box<dyn FnOnce() + Send + Sync>>,
+    _guard: std::sync::Arc<StopGuard>,
+}
+
+impl FtpStream {
+    pub(crate) fn new(
+        inner: tokio::io::DuplexStream,
+        abandon: Option<Box<dyn FnOnce() + Send + Sync>>,
+        guard: std::sync::Arc<StopGuard>,
+    ) -> Self {
+        Self {
+            inner,
+            abandon,
+            _guard: guard,
+        }
+    }
+}
+
+impl Drop for FtpStream {
+    fn drop(&mut self) {
+        // Before the pipe closes, so that seal sees the abandoning before the end.
+        if let Some(abandon) = self.abandon.take() {
+            abandon();
+        }
+    }
+}
+
+impl std::fmt::Debug for FtpStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FtpStream").finish_non_exhaustive()
+    }
+}
+
+impl tokio::io::AsyncRead for FtpStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for FtpStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let shut = std::pin::Pin::new(&mut this.inner).poll_shutdown(cx);
+        if matches!(shut, std::task::Poll::Ready(Ok(()))) {
+            // The file's end, not an abandoning.
+            this.abandon = None;
+        }
+        shut
+    }
+}
+
+/// Whether a transfer completed, once it has ended: the server's confirmation, or why
+/// not, such as [`ErrorCode::FtpRefused`] or the session reaching `ftps_max_session`.
+pub struct FtpDone {
+    receiver: tokio::sync::oneshot::Receiver<Result<(), SealError>>,
+    _guard: std::sync::Arc<StopGuard>,
+}
+
+impl FtpDone {
+    pub(crate) fn new(
+        receiver: tokio::sync::oneshot::Receiver<Result<(), SealError>>,
+        guard: std::sync::Arc<StopGuard>,
+    ) -> Self {
+        Self {
+            receiver,
+            _guard: guard,
+        }
+    }
+}
+
+impl std::fmt::Debug for FtpDone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FtpDone").finish_non_exhaustive()
+    }
+}
+
+impl std::future::Future for FtpDone {
+    type Output = Result<(), SealError>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.get_mut().receiver)
+            .poll(cx)
+            .map(|received| {
+                received.unwrap_or_else(|_| {
+                    Err(SealError::new(
+                        ErrorCode::Transport,
+                        "the session ended without saying whether the transfer completed",
+                    ))
+                })
+            })
+    }
+}
+
 /// The buffer between an application and a session.
 pub(crate) const SESSION_BUFFER: usize = 64 * 1024;
 
@@ -642,6 +876,14 @@ pub trait SealClient: Send + Sync {
     /// with a status other than 0 is not an error: its status is in
     /// [`SshExec::exit`].
     async fn ssh_exec(&self, request: SshExecRequest) -> Result<SshExec, SealError>;
+
+    /// Does one operation on an FTPS server, logging in with a sealed password: seal
+    /// verifies the server's certificate as the policy says, and sends the password
+    /// only then. A listing or a change comes back when it is done; a download or an
+    /// upload as soon as the server has taken it, as an [`FtpTransfer`]. A refusal is an
+    /// error with its code, such as [`ErrorCode::UpstreamTls`],
+    /// [`ErrorCode::FtpAuthFailed`] or [`ErrorCode::FtpRefused`].
+    async fn ftp(&self, request: FtpRequest) -> Result<FtpReply, SealError>;
 
     /// What seal says about itself.
     async fn info(&self) -> Result<Info, SealError>;
