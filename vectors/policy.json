@@ -435,6 +435,68 @@
       }
     },
     {
+      "name": "FTPS destination that does not verify the server",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "ftp.example.com",
+              "port": 21,
+              "scheme": "ftps",
+              "tls": "unverified",
+              "user": {
+                "literal": "u"
+              }
+            },
+            "inject": {
+              "ftp_password": {}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "FTPS certificate pin without its hash's name",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "ftp.example.com",
+              "port": 21,
+              "scheme": "ftps",
+              "tls": {
+                "pin": [
+                  "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                ]
+              },
+              "user": {
+                "literal": "u"
+              }
+            },
+            "inject": {
+              "ftp_password": {}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "FTP password at an HTTP destination",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "scheme": "https"
+            },
+            "inject": {
+              "ftp_password": {}
+            }
+          }
+        ]
+      }
+    },
+    {
       "name": "nested response policy",
       "policy": {
         "rules": [
@@ -514,6 +576,10 @@
     {
       "canonical": "{\"rules\":[{\"destination\":{\"scheme\":\"ssh\",\"host\":\"sftp.example.com\",\"port\":22,\"user\":{\"literal\":\"ingest\"},\"host_keys\":[\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBWvL3pH6xOwvBt7xdxGzMbq0bTjrix85cxIWAIUkAdU\",\"ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAZnu5P8O1th6SmUzb/RlVOFrGsAm3XWDKS7a1rezL0XPyylxMKn3j9SOITjDWHJhVaa1SD/cGCrN/Iji0e9YDE=\"]},\"inject\":{\"ssh_key\":{}}}]}",
       "name": "SSH key, for a server with two host keys"
+    },
+    {
+      "canonical": "{\"rules\":[{\"destination\":{\"scheme\":\"ftps\",\"host\":\"ftp.example.com\",\"port\":990,\"user\":{\"literal\":\"ingest\"},\"tls\":{\"pin\":[\"sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\"]},\"implicit_tls\":true},\"inject\":{\"ftp_password\":{}}}]}",
+      "name": "FTPS password, for a server with a pinned self-signed certificate"
     },
     {
       "canonical": "{\"intake\":{\"outputs\":{\"api_key\":\"ksDuskwoEUsOeEeE5i_NObMkhp-_ZJmlJ2CK1cmBYWQ\",\"signing_secret\":\"pzLeGqSSkVqCIif-KjedcMI-ewPffAqrmrL0FFoStRI\"},\"not_after\":1800000000}}",

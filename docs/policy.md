@@ -152,6 +152,50 @@ Postgres role's privileges are for the database. [`ssh.md`](ssh.md) has how an
 application uses a session or runs a command, and examples of such a configuration for
 OpenSSH.
 
+### FTPS
+
+FTP over TLS. FTP sends the password itself, so there is no option that leaves the
+server unverified, and none for plain FTP.
+
+```json
+{
+  "rules": [{
+    "destination": {
+      "scheme": "ftps", "host": "ftp.example.com", "port": 21,
+      "user": { "literal": "ingest" },
+      "tls": { "pin": ["sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="] }
+    },
+    "inject": { "ftp_password": {} }
+  }]
+}
+```
+
+| Option | Meaning |
+|---|---|
+| `user` | The user a session logs in as |
+| `implicit_tls` | `true` for implicit FTPS, where TLS starts as the connection opens, usually on port 990. Left out, TLS starts with `AUTH TLS` (explicit FTPS), usually on port 21 |
+| `tls` | `"verify_full"` (the default) checks the configured roots and the host name, `{ "ca": "…" }` a specific CA in PEM, and `{ "pin": […] }` the certificate's public key |
+
+A pin is the SHA-256 of the certificate's public key (its DER `SubjectPublicKeyInfo`),
+written as curl's `--pinnedpubkey` takes it: `sha256//` and the hash in padded base64.
+One to eight may be listed, so that a server can change its key without the value being
+sealed again. A pinned certificate's issuer, names and dates are not checked, as an SSH
+host key's are not: pins are for a server with a self-signed certificate, which a `ca`
+cannot verify when the certificate says it is a CA itself, as `openssl req -x509` makes
+one by default. Get the pin from the server's operator, or compute it from the server
+and check it against the operator's copy before sealing it:
+
+```sh
+openssl s_client -connect ftp.example.com:21 -starttls ftp </dev/null 2>/dev/null \
+  | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der \
+  | openssl dgst -sha256 -binary | openssl enc -base64
+```
+
+`curl --ssl-reqd --pinnedpubkey 'sha256//…' ftp://ftp.example.com/` then checks it.
+What a session can do once logged in, such as reading only, or within a directory, is
+for the server's configuration of the user. [`ftps.md`](ftps.md) has how an application
+uses one.
+
 ## Injections
 
 ### `header`
@@ -480,6 +524,24 @@ the server, so the destination's host keys are what keeps it from anyone else. P
 }] }
 ```
 
+### `ftp_password`
+
+The secret is the password of an FTP login. It is sent only over TLS, once the server's
+certificate is verified as the destination says. Needs an FTPS destination.
+
+```json
+{ "rules": [{
+  "destination": {
+    "scheme": "ftps", "host": "ftp.example.com", "port": 990,
+    "user": { "field": "user" },
+    "implicit_tls": true,
+    "tls": "verify_full"
+  },
+  "inject": { "ftp_password": {} },
+  "plain": ["user"]
+}] }
+```
+
 ### `companion`
 
 This value is not used directly. Another field's rule uses it at this destination, and
@@ -776,7 +838,8 @@ raise seal's memory ceiling. None may be zero.
     "buffered_total_timeout_s": 30,
     "max_stream_duration_s": 3600,
     "pg_max_session_s": 3600,
-    "ssh_max_session_s": 3600
+    "ssh_max_session_s": 3600,
+    "ftps_max_session_s": 3600
   }
 }] }
 ```
@@ -853,6 +916,7 @@ plain HTTP and private addresses have to be written out. An endpoint's host may 
 | `postgres_with_tls(host, port, user, tls)` | A Postgres password, with SCRAM only, for a server verified against its own CA or [not verified](postgres.md#servers-that-cannot-be-verified) |
 | `ssh_key(host, port, user, host_keys)` | An SSH private key, for a server holding one of `host_keys` |
 | `ssh_password(host, port, user, host_keys)` | An SSH password, for a server holding one of `host_keys` |
+| `ftp_password(host, port, user, implicit_tls, tls)` | An FTP password, for an FTPS server whose certificate `tls` verifies |
 
 A part of a composite credential comes from a `PartSource`: `Literal` fixes it in the policy,
 `Plain` lists it in `plain`, and `Sealed` generates a companion policy for that field, returned

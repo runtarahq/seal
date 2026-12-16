@@ -11,9 +11,9 @@
 use std::collections::BTreeMap;
 
 use super::{
-    AwsScope, AzureService, Definition, Destination, HmacHash, Host, Inject, JwtAlg, JwtAudience,
-    JwtClaims, JwtHeader, Part, PayloadMode, PgTls, Policy, ResponseFormat, Rule, Scheme,
-    SealResponse, SealedField, SshHostKey, Verify,
+    AwsScope, AzureService, Definition, Destination, FtpsTls, HmacHash, Host, Inject, JwtAlg,
+    JwtAudience, JwtClaims, JwtHeader, Part, PayloadMode, PgTls, Policy, ResponseFormat, Rule,
+    Scheme, SealResponse, SealedField, SshHostKey, Verify,
 };
 use crate::error::FormatError;
 use crate::id::{FieldName, PolicyName};
@@ -551,6 +551,34 @@ fn ssh(
     )))
 }
 
+/// An FTP password, for an FTPS server whose certificate `tls` verifies: against the
+/// configured roots, a CA of its own, or pinned public keys for a self-signed
+/// certificate. TLS starts with `AUTH TLS`, unless `implicit_tls`, where it starts as
+/// the connection opens, as on port 990.
+///
+/// # Errors
+///
+/// Returns [`FormatError::InvalidPolicy`] if the host, port, user or TLS options are
+/// not valid.
+pub fn ftp_password(
+    host: &str,
+    port: u16,
+    user: &str,
+    implicit_tls: bool,
+    tls: FtpsTls,
+) -> Result<Policy, FormatError> {
+    finish(Policy::from_rule(Rule::new(
+        Destination::Ftps {
+            host: Host::new(host)?,
+            port,
+            user: Part::Literal(user.to_owned()),
+            implicit_tls,
+            tls,
+        },
+        Inject::FtpPassword {},
+    )))
+}
+
 impl Policy {
     fn from_rule(rule: Rule) -> Self {
         Self {
@@ -699,7 +727,9 @@ fn exact_endpoint(url: &str) -> Result<Destination, FormatError> {
             path_prefix: None,
             path: Some(exact),
         }),
-        other @ (Destination::Postgres { .. } | Destination::Ssh { .. }) => Ok(other),
+        other @ (Destination::Postgres { .. }
+        | Destination::Ssh { .. }
+        | Destination::Ftps { .. }) => Ok(other),
     }
 }
 
@@ -754,7 +784,9 @@ mod tests {
             Destination::Http {
                 host, path_prefix, ..
             } => (host.as_str().to_owned(), path_prefix.clone()),
-            Destination::Postgres { .. } | Destination::Ssh { .. } => panic!("not HTTP"),
+            Destination::Postgres { .. } | Destination::Ssh { .. } | Destination::Ftps { .. } => {
+                panic!("not HTTP")
+            }
         }
     }
 
@@ -1381,6 +1413,51 @@ mod tests {
         let policies = oauth_client(&oauth(OAuthClientAuth::ClientSecretPost)).unwrap();
         assert!(!policies.client.shared);
         assert!(policies.client.rules[0].require_form.is_empty());
+    }
+
+    #[test]
+    fn the_ftps_builder_verifies_the_server_and_refuses_invalid_inputs() {
+        use crate::policy::SpkiPin;
+        let pin = SpkiPin::of_public_key(b"key");
+
+        let policy =
+            ftp_password("ftp.example.com", 21, "ingest", false, FtpsTls::VerifyFull).unwrap();
+        assert_eq!(policy.rules[0].inject, Inject::FtpPassword {});
+        assert!(matches!(
+            &policy.rules[0].destination,
+            Destination::Ftps {
+                host,
+                port: 21,
+                user: Part::Literal(user),
+                implicit_tls: false,
+                tls: FtpsTls::VerifyFull,
+            } if host.as_str() == "ftp.example.com" && user == "ingest"
+        ));
+        let pinned = ftp_password(
+            "ftp.example.com",
+            990,
+            "ingest",
+            true,
+            FtpsTls::Pin(vec![pin.clone()]),
+        )
+        .unwrap();
+        let canonical = pinned.canonical_json().unwrap();
+        assert_eq!(Policy::from_json(&canonical).unwrap(), pinned);
+
+        let tls = || FtpsTls::Pin(vec![pin.clone()]);
+        ftp_password("*.example.com", 21, "u", false, tls()).unwrap_err();
+        ftp_password("ftp.example.com", 0, "u", false, tls()).unwrap_err();
+        ftp_password("ftp.example.com", 21, "", false, tls()).unwrap_err();
+        ftp_password("ftp.example.com", 21, "u\r\nQUIT", false, tls()).unwrap_err();
+        ftp_password("ftp.example.com", 21, "u", false, FtpsTls::Pin(vec![])).unwrap_err();
+        ftp_password(
+            "ftp.example.com",
+            21,
+            "u",
+            false,
+            FtpsTls::Ca("x".to_owned()),
+        )
+        .unwrap_err();
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::id::FieldName;
 
 use super::{
-    AwsScope, Definition, Destination, Inject, JwtAudience, JwtClaims, JwtHeader,
+    AwsScope, Definition, Destination, FtpsTls, Inject, JwtAudience, JwtClaims, JwtHeader,
     MAX_INTAKE_OUTPUTS, MAX_POLICY_BYTES, Part, PgTls, Policy, ResponseFormat, Rule, RuleLimits,
     Scheme, SealResponse,
 };
@@ -18,6 +18,7 @@ const MAX_SEALED_FIELDS: usize = 8;
 const MAX_EXPOSED_CLAIMS: usize = 8;
 const MAX_DATABASES: usize = 64;
 const MAX_HOST_KEYS: usize = 8;
+const MAX_CERTIFICATE_PINS: usize = 8;
 const MAX_JWT_LIFETIME_S: u16 = 300;
 const MAX_NAME_BYTES: usize = 256;
 const MAX_AUDIENCE_BYTES: usize = 2048;
@@ -264,6 +265,31 @@ fn destination(destination: &Destination) -> Result<(), FormatError> {
             }
             Ok(())
         }
+        Destination::Ftps {
+            host,
+            port,
+            user,
+            tls,
+            ..
+        } => {
+            require(!host.is_pattern(), "an FTPS host cannot be a pattern")?;
+            require(*port != 0, "port is zero")?;
+            part(user)?;
+            match tls {
+                FtpsTls::VerifyFull => Ok(()),
+                FtpsTls::Ca(ca) => pem(ca),
+                FtpsTls::Pin(pins) => {
+                    require(
+                        !pins.is_empty() && pins.len() <= MAX_CERTIFICATE_PINS,
+                        "an FTPS destination pins between 1 and 8 public keys",
+                    )?;
+                    for (index, pin) in pins.iter().enumerate() {
+                        require(!pins[..index].contains(pin), "a certificate pin repeats")?;
+                    }
+                    Ok(())
+                }
+            }
+        }
     }
 }
 
@@ -430,7 +456,10 @@ fn inject(inject: &Inject) -> Result<(), FormatError> {
             !(*require_channel_binding && (*allow_md5 || *allow_cleartext_password)),
             "require_channel_binding cannot go with allow_md5 or allow_cleartext_password",
         ),
-        Inject::SshKey {} | Inject::SshPassword {} | Inject::Companion { .. } => Ok(()),
+        Inject::SshKey {}
+        | Inject::SshPassword {}
+        | Inject::FtpPassword {}
+        | Inject::Companion { .. } => Ok(()),
     }
 }
 
@@ -486,11 +515,14 @@ fn injection_fits_destination(rule: &Rule) -> Result<(), FormatError> {
             "a client certificate needs a verified server",
         ),
         (_, Inject::Companion { .. })
-        | (Destination::Ssh { .. }, Inject::SshKey {} | Inject::SshPassword {}) => Ok(()),
+        | (Destination::Ssh { .. }, Inject::SshKey {} | Inject::SshPassword {})
+        | (Destination::Ftps { .. }, Inject::FtpPassword {}) => Ok(()),
         (Destination::Postgres { .. }, _) => {
             refuse("a Postgres rule injects a password or a client certificate")
         }
         (Destination::Ssh { .. }, _) => refuse("an SSH rule injects a private key or a password"),
+        (Destination::Ftps { .. }, _) => refuse("an FTPS rule injects a password"),
+        (_, Inject::FtpPassword {}) => refuse("only an FTPS rule injects an FTP password"),
         (Destination::Http { .. }, Inject::PgPassword { .. }) => {
             refuse("an HTTP rule cannot inject a Postgres password")
         }
@@ -595,6 +627,7 @@ fn limits(limits: &RuleLimits) -> Result<(), FormatError> {
         limits.max_stream_duration_s,
         limits.pg_max_session_s,
         limits.ssh_max_session_s,
+        limits.ftps_max_session_s,
     ];
     require(
         limits.buffer_cap_bytes != Some(0) && !timeouts.contains(&Some(0)),

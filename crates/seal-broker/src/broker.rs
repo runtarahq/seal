@@ -1631,6 +1631,7 @@ mod tests {
             max_stream_duration_s: None,
             pg_max_session_s: None,
             ssh_max_session_s: None,
+            ftps_max_session_s: None,
         });
         assert_eq!(looser.buffer_cap, limits.buffer_cap);
         assert_eq!(looser.idle_timeout, limits.idle_timeout);

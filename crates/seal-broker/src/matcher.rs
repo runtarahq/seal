@@ -322,6 +322,7 @@ fn parts_of(inject: &Inject) -> Vec<&Part> {
         | Inject::PgPassword { .. }
         | Inject::SshKey {}
         | Inject::SshPassword {}
+        | Inject::FtpPassword {}
         | Inject::Companion { .. } => Vec::new(),
     }
 }
@@ -482,6 +483,7 @@ fn placements_of(inject: &Inject) -> Vec<Placement> {
         Inject::ClientCert { .. } => vec![Placement::Unique("client certificate")],
         Inject::PgPassword { .. } => vec![Placement::Unique("Postgres login")],
         Inject::SshKey {} | Inject::SshPassword {} => vec![Placement::Unique("SSH login")],
+        Inject::FtpPassword {} => vec![Placement::Unique("FTP login")],
         Inject::Companion { .. } => Vec::new(),
     }
 }
@@ -733,6 +735,7 @@ fn strictest_limits<'a>(rules: impl Iterator<Item = &'a Rule>) -> RuleLimits {
             max_stream_duration_s: tighter(all.max_stream_duration_s, limits.max_stream_duration_s),
             pg_max_session_s: tighter(all.pg_max_session_s, limits.pg_max_session_s),
             ssh_max_session_s: tighter(all.ssh_max_session_s, limits.ssh_max_session_s),
+            ftps_max_session_s: tighter(all.ftps_max_session_s, limits.ftps_max_session_s),
         })
 }
 

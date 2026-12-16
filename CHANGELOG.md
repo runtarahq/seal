@@ -5,6 +5,18 @@ All notable changes to seal are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Security fixes are also announced as
 GitHub Security Advisories.
 
+## [Unreleased]
+
+### Added
+
+- FTPS in the policy format: a destination with `scheme: "ftps"`, its `user`,
+  `implicit_tls` for TLS from the start of the connection, and `tls`, which always
+  verifies the server: against the configured roots, a CA of its own, or `pin`, the
+  SHA-256 of the certificate's public key as curl's `--pinnedpubkey` writes it, for a
+  self-signed certificate. The injection `ftp_password`, the limit
+  `ftps_max_session_s`, and the builder `ftp_password`. See
+  [`docs/policy.md`](docs/policy.md#ftps).
+
 ## [0.4.0]
 
 ### Added

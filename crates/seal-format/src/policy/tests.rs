@@ -1809,3 +1809,195 @@ fn an_ssh_session_limit_tightens_and_is_never_zero() {
     assert_eq!(policy.rules[0].limits.unwrap().ssh_max_session_s, Some(600));
     ssh(|r| r["limits"] = json!({ "ssh_max_session_s": 0 })).unwrap_err();
 }
+
+// FTPS.
+
+/// The pin of the empty string's SHA-256, and another.
+const PIN: &str = "sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+const OTHER_PIN: &str = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+fn ftps(change: impl FnOnce(&mut Value)) -> Result<Policy, FormatError> {
+    let mut rule = json!({
+        "destination": {
+            "scheme": "ftps", "host": "ftp.example.com", "port": 21,
+            "user": { "literal": "ingest" }
+        },
+        "inject": { "ftp_password": {} }
+    });
+    change(&mut rule);
+    parse(&json!({ "rules": [rule] }))
+}
+
+#[test]
+fn accepts_an_ftps_rule_verifying_the_server_each_way() {
+    let policy = ftps(|_| {}).unwrap();
+    let Destination::Ftps {
+        host,
+        port,
+        user,
+        implicit_tls,
+        tls,
+    } = &policy.rules[0].destination
+    else {
+        panic!("not FTPS");
+    };
+    assert_eq!(host.as_str(), "ftp.example.com");
+    assert_eq!(*port, 21);
+    assert_eq!(*user, Part::Literal("ingest".to_owned()));
+    assert!(!implicit_tls);
+    assert_eq!(*tls, FtpsTls::VerifyFull);
+    assert_eq!(policy.rules[0].inject, Inject::FtpPassword {});
+    assert_eq!(policy.rules[0].destination.effective_port(), 21);
+
+    let implicit = ftps(|r| {
+        r["destination"]["implicit_tls"] = json!(true);
+        r["destination"]["port"] = json!(990);
+    })
+    .unwrap();
+    assert!(matches!(
+        implicit.rules[0].destination,
+        Destination::Ftps {
+            implicit_tls: true,
+            ..
+        }
+    ));
+    let pinned = ftps(|r| r["destination"]["tls"] = json!({ "pin": [PIN, OTHER_PIN] })).unwrap();
+    let Destination::Ftps {
+        tls: FtpsTls::Pin(pins),
+        ..
+    } = &pinned.rules[0].destination
+    else {
+        panic!("not pinned");
+    };
+    assert_eq!(pins[0].as_str(), PIN);
+    ftps(|r| r["destination"]["tls"] = json!({ "ca": "-----BEGIN CERTIFICATE-----\nx" })).unwrap();
+    // The user can come from the record, as a plain field or a sealed companion.
+    ftps(|r| {
+        r["destination"]["user"] = json!({ "field": "user" });
+        r["plain"] = json!(["user"]);
+    })
+    .unwrap();
+    ftps(|r| r["inject"] = json!({ "companion": {} })).unwrap();
+}
+
+#[test]
+fn an_ftps_rule_round_trips_in_one_canonical_form() {
+    let policy = ftps(|_| {}).unwrap();
+    let text = String::from_utf8(policy.canonical_json().unwrap()).unwrap();
+    assert_eq!(
+        text,
+        r#"{"rules":[{"destination":{"scheme":"ftps","host":"ftp.example.com","port":21,"user":{"literal":"ingest"}},"inject":{"ftp_password":{}}}]}"#
+    );
+    assert_eq!(Policy::from_json(text.as_bytes()).unwrap(), policy);
+    // The defaults, written out, are left out.
+    let written = ftps(|r| {
+        r["destination"]["implicit_tls"] = json!(false);
+        r["destination"]["tls"] = json!("verify_full");
+    })
+    .unwrap();
+    assert_eq!(written, policy);
+    let pinned = ftps(|r| {
+        r["destination"]["implicit_tls"] = json!(true);
+        r["destination"]["tls"] = json!({ "pin": [PIN] });
+    })
+    .unwrap();
+    let text = String::from_utf8(pinned.canonical_json().unwrap()).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            r#"{{"rules":[{{"destination":{{"scheme":"ftps","host":"ftp.example.com","port":21,"user":{{"literal":"ingest"}},"tls":{{"pin":["{PIN}"]}},"implicit_tls":true}},"inject":{{"ftp_password":{{}}}}}}]}}"#
+        )
+    );
+    assert_eq!(Policy::from_json(text.as_bytes()).unwrap(), pinned);
+}
+
+#[test]
+fn ftps_destinations_need_their_fields_and_no_others() {
+    for missing in ["port", "user"] {
+        ftps(|r| {
+            r["destination"].as_object_mut().unwrap().remove(missing);
+        })
+        .unwrap_err();
+    }
+    ftps(|r| r["destination"]["port"] = json!(0)).unwrap_err();
+    ftps(|r| r["destination"]["host"] = json!("*.example.com")).unwrap_err();
+    ftps(|r| r["destination"]["user"] = json!({ "literal": "" })).unwrap_err();
+    ftps(|r| r["destination"]["user"] = json!({ "literal": "a\r\nDELE x" })).unwrap_err();
+    for (option, value) in [
+        ("path_prefix", json!("/a")),
+        ("path", json!("/a")),
+        ("databases", json!(["a"])),
+        ("allow_replication", json!(false)),
+        ("host_keys", json!([ED25519])),
+        // FTP sends the password itself: never to a server that may be anyone.
+        ("tls", json!("unverified")),
+        ("tls", json!("plaintext")),
+        ("tls", json!({ "ca": "not pem" })),
+        ("implicit_tls", json!("yes")),
+    ] {
+        ftps(|r| r["destination"][option] = value).unwrap_err();
+    }
+    // implicit_tls belongs to FTPS alone, and a pin to FTPS.
+    with_destination(json!({ "scheme": "https", "host": "a.example.com", "implicit_tls": true }))
+        .unwrap_err();
+    postgres(|d| d["implicit_tls"] = json!(true)).unwrap_err();
+    postgres(|d| d["tls"] = json!({ "pin": [PIN] })).unwrap_err();
+    ssh(|r| r["destination"]["implicit_tls"] = json!(true)).unwrap_err();
+}
+
+#[test]
+fn an_ftps_destination_pins_between_one_and_eight_distinct_keys() {
+    ftps(|r| r["destination"]["tls"] = json!({ "pin": [] })).unwrap_err();
+    ftps(|r| r["destination"]["tls"] = json!({ "pin": [PIN, PIN] })).unwrap_err();
+    ftps(|r| r["destination"]["tls"] = json!({ "pin": ["sha256//AAAA"] })).unwrap_err();
+    let pins: Vec<String> = (0..9_u8)
+        .map(|index| {
+            format!(
+                "sha256//{}",
+                base64::engine::general_purpose::STANDARD.encode([index; 32])
+            )
+        })
+        .collect();
+    ftps(|r| r["destination"]["tls"] = json!({ "pin": pins[..8] })).unwrap();
+    ftps(|r| r["destination"]["tls"] = json!({ "pin": pins })).unwrap_err();
+}
+
+#[test]
+fn an_ftp_password_goes_only_to_an_ftps_destination() {
+    for inject in [
+        json!({ "header": { "name": "A", "format": "{}" } }),
+        json!({ "basic": { "username": { "literal": "u" } } }),
+        json!({ "pg_password": {} }),
+        json!({ "ssh_password": {} }),
+        json!({ "client_cert": { "cert": { "field": "cert" } } }),
+    ] {
+        ftps(|r| r["inject"] = inject.clone()).unwrap_err();
+    }
+    with_inject(json!({ "ftp_password": {} })).unwrap_err();
+    postgres_with_inject(json!({ "ftp_password": {} })).unwrap_err();
+    ssh(|r| r["inject"] = json!({ "ftp_password": {} })).unwrap_err();
+    ftps(|r| r["inject"] = json!({ "ftp_password": { "x": 1 } })).unwrap_err();
+}
+
+#[test]
+fn an_ftps_rule_has_none_of_the_http_options() {
+    for (option, value) in [
+        ("methods", json!(["GET"])),
+        ("allow_plain_http", json!(true)),
+        ("require_form", json!({ "a": ["b"] })),
+        ("allow_injected_path", json!("/bot{}")),
+    ] {
+        ftps(|r| r[option] = value).unwrap_err();
+    }
+    ftps(|r| r["allow_private_destination"] = json!(true)).unwrap();
+}
+
+#[test]
+fn an_ftps_session_limit_tightens_and_is_never_zero() {
+    let policy = ftps(|r| r["limits"] = json!({ "ftps_max_session_s": 600 })).unwrap();
+    assert_eq!(
+        policy.rules[0].limits.unwrap().ftps_max_session_s,
+        Some(600)
+    );
+    ftps(|r| r["limits"] = json!({ "ftps_max_session_s": 0 })).unwrap_err();
+}

@@ -159,6 +159,13 @@ fn valid_policies() -> Vec<(&'static str, Policy)> {
             "SSH key, for a server with two host keys",
             builder::ssh_key("sftp.example.com", 22, "ingest", &[SSH_ED25519, SSH_P256]).unwrap(),
         ),
+        (
+            "FTPS password, for a server with a pinned self-signed certificate",
+            Policy::from_json(
+                br#"{"rules":[{"destination":{"scheme":"ftps","host":"ftp.example.com","port":990,"user":{"literal":"ingest"},"tls":{"pin":["sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="]},"implicit_tls":true},"inject":{"ftp_password":{}}}]}"#,
+            )
+            .unwrap(),
+        ),
         ("intake naming two outputs", intake_policy()),
     ]
 }
@@ -379,6 +386,31 @@ fn invalid_policies() -> Vec<(&'static str, Value)> {
         (
             "SSH login at an HTTP destination",
             rule(https.clone(), json!({ "ssh_password": {} })),
+        ),
+        (
+            "FTPS destination that does not verify the server",
+            rule(
+                json!({
+                    "scheme": "ftps", "host": "ftp.example.com", "port": 21,
+                    "user": { "literal": "u" }, "tls": "unverified"
+                }),
+                json!({ "ftp_password": {} }),
+            ),
+        ),
+        (
+            "FTPS certificate pin without its hash's name",
+            rule(
+                json!({
+                    "scheme": "ftps", "host": "ftp.example.com", "port": 21,
+                    "user": { "literal": "u" },
+                    "tls": { "pin": ["47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="] }
+                }),
+                json!({ "ftp_password": {} }),
+            ),
+        ),
+        (
+            "FTP password at an HTTP destination",
+            rule(https.clone(), json!({ "ftp_password": {} })),
         ),
         ("nested response policy", {
             let mut policy = rule(https, bearer);
