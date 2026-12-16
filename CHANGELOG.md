@@ -16,6 +16,18 @@ GitHub Security Advisories.
   self-signed certificate. The injection `ftp_password`, the limit
   `ftps_max_session_s`, and the builder `ftp_password`. See
   [`docs/policy.md`](docs/policy.md#ftps).
+- FTPS sessions in `seal-broker`: `Broker::open_ftp_session` does one operation on an
+  FTPS server, `FtpSession::run`: a listing (`MLSD` where the server offers it, else
+  `LIST`), a download, an upload, a delete, a rename, or making or removing a
+  directory. seal logs in with the sealed password only once the server's certificate
+  is verified, protects every data connection (`PROT P`), resumes the control
+  connection's TLS session on each, as vsftpd and ProFTPD require, and opens them to
+  the address it already checked, whatever a `PASV` reply names. A path, user or
+  password that holds a line end is refused before seal connects. A transfer is
+  audited when it begins and when it ends, with the server's reply code in `status`;
+  audit records have `to`, a rename's new path. The limit `limits.ftps_max_session`
+  (8 hours by default), and the error codes `FTP_AUTH_FAILED` and `FTP_REFUSED`, whose
+  detail has the server's reply code but never its text.
 
 ## [0.4.0]
 

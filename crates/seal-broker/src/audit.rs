@@ -65,6 +65,8 @@ pub struct AuditRecord {
     pub exit_status: Option<u32>,
     /// For an SSH command: the signal that ended it, such as `KILL`.
     pub exit_signal: Option<String>,
+    /// For an FTPS rename: the new path. `path` has the one renamed.
+    pub to: Option<String>,
 }
 
 /// How a request ended.
@@ -225,6 +227,7 @@ mod tests {
             command: None,
             exit_status: None,
             exit_signal: None,
+            to: None,
         }
     }
 
@@ -262,6 +265,7 @@ mod tests {
                 "rules",
                 "shared",
                 "status",
+                "to",
                 "ts",
                 "verified"
             ]

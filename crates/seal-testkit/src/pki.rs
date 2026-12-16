@@ -68,6 +68,34 @@ impl TestPki {
         }
     }
 
+    /// A self-signed certificate for these names that says it is a CA, as `openssl req
+    /// -x509` makes one by default: what a server with a certificate of its own often
+    /// presents, and what no CA can verify.
+    ///
+    /// # Panics
+    ///
+    /// Panics if certificates cannot be made, which only a broken build causes.
+    #[must_use]
+    pub fn self_signed(names: &[&str]) -> Issued {
+        let key = KeyPair::generate().unwrap_or_else(|_| unreachable!("key generation"));
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let mut params =
+            CertificateParams::new(names).unwrap_or_else(|_| unreachable!("parameters"));
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "self-signed");
+        let cert = params
+            .self_signed(&key)
+            .unwrap_or_else(|_| unreachable!("self-signing"));
+        Issued {
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+            cert_der: cert.der().clone(),
+            key_der: key.serialize_der(),
+        }
+    }
+
     fn issue(&self, params: CertificateParams) -> Issued {
         let key = KeyPair::generate().unwrap_or_else(|_| unreachable!("key generation"));
         self.issue_for(params, &key)

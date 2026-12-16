@@ -276,6 +276,7 @@ impl Service {
             command: None,
             exit_status: None,
             exit_signal: None,
+            to: None,
         };
         self.audit
             .record(&record)

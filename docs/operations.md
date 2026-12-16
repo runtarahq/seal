@@ -161,6 +161,7 @@ coming from inside. `deny_cidrs` wins over both.
 | `limits.max_stream_duration` | none | An optional total deadline for streams |
 | `limits.pg_max_session` | `8h` | The longest a [Postgres session](postgres.md) may last. A rule's `pg_max_session_s` can shorten it |
 | `limits.ssh_max_session` | `8h` | The longest an SSH session may last, an SFTP session or a command, which is then sent `TERM`. A rule's `ssh_max_session_s` can shorten it |
+| `limits.ftps_max_session` | `8h` | The longest an [FTPS session](ftps.md) may last: one operation, such as a transfer, which is then abandoned. A rule's `ftps_max_session_s` can shorten it |
 | `limits.max_intake_lifetime` | `15m` | How far ahead an [intake envelope](format.md#intake-envelopes)'s `not_after` may be when it is admitted. Whoever seals the envelope writes that time, so this is what bounds it. Keep the hosts' clocks closer than this |
 | `limits.shutdown_grace` | `30s` | Once told to stop, how long requests under way may take to finish. Those still running are then ended, so that each writes its audit record. Give seal's supervisor longer than this before it kills the process |
 | `limits.rate_per_caller` | `1000/s` | |
