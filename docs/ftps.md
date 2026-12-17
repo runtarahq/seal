@@ -63,8 +63,8 @@ client
 
 The operations are `List`, `Get`, `Put`, `Delete`, `Rename`, `Mkdir` and `Rmdir`. A
 path is the server's, relative to the directory the user logs in to unless it starts
-with `/`, at most 1024 bytes, with no line end or NUL. A listing's path may be empty,
-for that directory.
+with `/`, at most 1024 bytes, with no control characters. A listing's path may be empty,
+for that directory, and may not start with `-` (ignoring leading spaces).
 
 - A download is read to its end, and `done` then says whether the server sent all of
   it. Read the stream to its end before `done`: a download waits for the application
@@ -168,10 +168,12 @@ write_enable=NO
    and asks for binary transfers (`TYPE I`).
 6. For a transfer or a listing, it opens a passive data connection (`EPSV`, or `PASV`
    for an older server) to the address of the control connection, whatever the
-   server's reply names: a server cannot point seal at another host. TLS on each data
+   server's reply names, on an unprivileged port (`>= 1024`): a server cannot point
+   seal at another host or a privileged service on the same host. TLS on each data
    connection resumes the control connection's session, which servers such as vsftpd
-   and ProFTPD require, so that whoever opens it is shown to be whoever logged in.
-   There is no active mode.
+   and ProFTPD require, so that whoever opens it is shown to be whoever logged in, and
+   downloads and listings require TLS `close_notify` so a network attacker cannot
+   silently truncate them. There is no active mode.
 7. Then `QUIT`.
 
 ## Errors
@@ -197,7 +199,10 @@ The server's text is never passed on. Once a transfer is under way, a failure is
 
 A session ends when nothing moves for the idle timeout, or at `ftps_max_session`
 (default 8 hours), whichever comes first. A rule's `ftps_max_session_s` can shorten it.
-Each session is one operation, so a long transfer is one session.
+Each session is one operation, so a long transfer is one session. A listing holds one
+of `max_concurrent_buffered` and is capped at `buffer_cap` bytes (and 100,000 entries,
+with each line at most 4096 bytes). Each active transfer or listing holds two upstream
+connections (control and data) against `pools.max_upstream_connections`.
 
 A transfer is recorded as `started` once the server has taken it, before the
 application can use it, and again when it ends, with its bytes each way and the

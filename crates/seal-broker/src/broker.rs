@@ -698,38 +698,16 @@ impl Broker {
     /// Returns a [`BrokerError`] with the reason, which never includes a value. A refusal
     /// is audited.
     pub async fn open_ftp_session(&self, request: FtpRequest) -> Result<FtpSession, BrokerError> {
-        let ts = self
-            .clock
-            .now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
-        let mut record = AuditRecord {
-            ts,
-            op: "ftp",
-            caller: request.caller.clone(),
-            keyset: request.keyset.to_string(),
-            item: request.item.to_string(),
-            fields: request.sealed.keys().map(ToString::to_string).collect(),
-            shared: Vec::new(),
-            rules: Vec::new(),
-            method: request.operation.as_str().to_owned(),
-            host: Some(format!("{}:{}", request.host, request.port)),
-            path: Some(request.operation.path().to_owned()),
-            status: None,
-            bytes_in: 0,
-            bytes_out: 0,
-            ms: 0,
-            outcome: Outcome::Refused,
-            code: None,
-            pg_auth: None,
-            verified: None,
-            expires_s: None,
-            policies: Vec::new(),
-            command: None,
-            exit_status: None,
-            exit_signal: None,
-            to: request.operation.to().map(ToOwned::to_owned),
-        };
+        let mut record = self.first_record(
+            "ftp",
+            &request.caller,
+            &request.keyset,
+            &request.item,
+            &request.sealed,
+        );
+        record.method = request.operation.as_str().to_owned();
+        record.host = Some(format!("{}:{}", request.host, request.port));
+        record.outcome = Outcome::Refused;
         match self.prepare_ftp_session(request, &mut record).await {
             Ok(session) => Ok(session),
             Err(error) => {
@@ -758,6 +736,8 @@ impl Broker {
             ..
         } = request;
         crate::ftps::session::check_operation(&operation)?;
+        record.path = Some(operation.path().to_owned());
+        record.to = operation.to().map(ToOwned::to_owned);
         let (secrets, policies, _) = self.open_all(&keyset, &item, &sealed).await?;
         let names: BTreeSet<FieldName> = plain.keys().cloned().collect();
         let plan = decide(
@@ -778,13 +758,18 @@ impl Broker {
             plain: &plain,
         };
         // Both go on the control connection as commands' arguments, so neither may end
-        // the line: checked before any connection.
-        let user = String::from_utf8(sources.part(&terms.user)?.to_vec())
-            .map_err(|_| BrokerError::new(ErrorCode::BadRequest, "the user is not UTF-8"))?;
-        if user.is_empty() || !crate::ftps::session::sendable(&user) {
+        // the line or carry control characters: checked before any connection.
+        let raw_user = sources.part(&terms.user)?;
+        let user = zeroize::Zeroizing::new(
+            std::str::from_utf8(&raw_user)
+                .map_err(|_| BrokerError::new(ErrorCode::BadRequest, "the user is not UTF-8"))?
+                .to_owned(),
+        );
+        drop(raw_user);
+        if user.is_empty() || !crate::ftps::session::sendable_user(&user) {
             return Err(BrokerError::new(
                 ErrorCode::BadRequest,
-                "the user is empty or holds a line end",
+                "the user is empty or holds a control character",
             ));
         }
         let field = &terms.password;
@@ -815,7 +800,7 @@ impl Broker {
         Ok(FtpSession {
             host,
             port,
-            user,
+            user: Some(user),
             password: Some(password),
             implicit_tls: terms.implicit_tls,
             tls: terms.tls,
@@ -824,6 +809,8 @@ impl Broker {
             connect_timeout: limits.connect_timeout,
             idle_timeout: limits.idle_timeout,
             max_session: limits.ftps_max_session,
+            buffer_cap: usize::try_from(limits.buffer_cap).unwrap_or(usize::MAX),
+            buffers: Arc::clone(&self.buffers),
             client: Arc::clone(&self.client),
             audit: Arc::clone(&self.audit),
             record: Some(record),

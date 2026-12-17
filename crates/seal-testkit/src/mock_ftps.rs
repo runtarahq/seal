@@ -51,6 +51,13 @@ pub enum Misbehaviour {
     Silent,
     /// It refuses `PROT P`.
     NoProtection,
+    /// It drops the data TLS stream without sending `close_notify`, then still sends
+    /// `226 Transfer done.` on the control channel (simulating TLS truncation).
+    TruncateData,
+    /// Its `EPSV` reply names a privileged port (443).
+    PrivilegedPassivePort,
+    /// On a listing, it writes one entry and stalls until the client disconnects.
+    StallListing,
 }
 
 /// How the server is set up.
@@ -74,6 +81,8 @@ pub struct Setup {
     pub misbehaviour: Misbehaviour,
     /// The files it starts with, by path, and its directories.
     pub files: BTreeMap<String, Vec<u8>>,
+    /// If set, returned verbatim on `LIST` / `MLSD` instead of generating from `files`.
+    pub raw_listing: Option<Vec<u8>>,
 }
 
 impl Setup {
@@ -91,6 +100,7 @@ impl Setup {
             mlsd: true,
             misbehaviour: Misbehaviour::None,
             files: BTreeMap::new(),
+            raw_listing: None,
         }
     }
 }
@@ -338,6 +348,10 @@ async fn session(
                     send(out, "502 EPSV not implemented.").await?;
                     continue;
                 }
+                if setup.misbehaviour == Misbehaviour::PrivilegedPassivePort {
+                    send(out, "229 Entering Extended Passive Mode (|||443|)").await?;
+                    continue;
+                }
                 let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
                 let port = listener.local_addr()?.port();
                 passive = Some(listener);
@@ -405,10 +419,16 @@ async fn session(
                 match verb.as_str() {
                     "RETR" => {
                         data.write_all(&file.unwrap_or_default()).await?;
-                        data.shutdown().await?;
-                        // Waits for the client to close its side, as vsftpd does.
-                        let mut rest = Vec::new();
-                        let _ = data.read_to_end(&mut rest).await;
+                        data.flush().await?;
+                        if setup.misbehaviour == Misbehaviour::TruncateData {
+                            // Close TCP without TLS close_notify, then send 226.
+                            drop(data);
+                        } else {
+                            data.shutdown().await?;
+                            // Waits for the client to close its side, as vsftpd does.
+                            let mut rest = Vec::new();
+                            let _ = data.read_to_end(&mut rest).await;
+                        }
                     }
                     "STOR" => {
                         let mut contents = Vec::new();
@@ -421,14 +441,29 @@ async fn session(
                         state.lock().unwrap().files.insert(name, contents);
                     }
                     _ => {
-                        let listing = {
-                            let state = state.lock().unwrap();
-                            listing(&state, &name, verb == "MLSD")
+                        let listing = match &setup.raw_listing {
+                            Some(raw) => raw.clone(),
+                            None => {
+                                let state = state.lock().unwrap();
+                                listing(&state, &name, verb == "MLSD").into_bytes()
+                            }
                         };
-                        data.write_all(listing.as_bytes()).await?;
-                        data.shutdown().await?;
-                        let mut rest = Vec::new();
-                        let _ = data.read_to_end(&mut rest).await;
+                        data.write_all(&listing).await?;
+                        data.flush().await?;
+                        if setup.misbehaviour == Misbehaviour::StallListing {
+                            let mut rest = [0_u8; 16];
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(30), data.read(&mut rest))
+                                    .await;
+                            return Ok(());
+                        }
+                        if setup.misbehaviour == Misbehaviour::TruncateData {
+                            drop(data);
+                        } else {
+                            data.shutdown().await?;
+                            let mut rest = Vec::new();
+                            let _ = data.read_to_end(&mut rest).await;
+                        }
                     }
                 }
                 send(out, "226 Transfer done.").await?;

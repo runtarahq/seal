@@ -1247,4 +1247,37 @@ mode_matrix! {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(server.mock.file("files/partial.bin").is_none());
     };
+
+    ftps_large_listing_with_long_names_streams_over_grpc => |mode: Mode| async move {
+        use seal_client::{FtpOperation, FtpReply};
+        // 1,200 entries with 150-byte names (~220 KiB total), exceeding the 128 KiB
+        // gRPC max_encoding_message_size if batched by fixed count (F-04).
+        let raw: Vec<u8> = (0..1200)
+            .map(|i| format!("type=file;size=1; {prefix}-{i:04}.csv\r\n", prefix = "x".repeat(140)))
+            .collect::<String>()
+            .into_bytes();
+        let certificate = seal_testkit::pki::TestPki::self_signed(&[HOST]);
+        let pin = seal_format::policy::SpkiPin::of_public_key(&certificate.spki_der)
+            .as_str()
+            .to_owned();
+        let mut setup = seal_testkit::mock_ftps::Setup::new(certificate, FTP_USER, FTP_PASSWORD);
+        setup.raw_listing = Some(raw);
+        let server = Ftps {
+            mock: seal_testkit::mock_ftps::MockFtps::start(setup).await,
+            pin,
+        };
+        let instance = start(mode, Options::default(), &[]).await;
+        let value = instance.setup.seal("password", FTP_PASSWORD.as_bytes(), &server.policy()).await;
+        let FtpReply::Listing(entries) = instance
+            .client
+            .ftp(server.request(&value, FtpOperation::List(String::new())))
+            .await
+            .unwrap()
+        else {
+            panic!("not a listing");
+        };
+        assert_eq!(entries.len(), 1200);
+        assert_eq!(entries[0].name, format!("{}-0000.csv", "x".repeat(140)));
+        assert_eq!(entries[1199].name, format!("{}-1199.csv", "x".repeat(140)));
+    };
 }

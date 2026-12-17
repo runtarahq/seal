@@ -932,7 +932,7 @@ fn ftp_stream(
                 return;
             }
         };
-        for chunk in entries.chunks(ENTRIES_PER_MESSAGE) {
+        for chunk in entry_batches(&entries) {
             let message = FtpOut {
                 f: Some(ftp_out::F::Entries(FtpEntries {
                     entries: chunk.iter().map(wire_entry).collect(),
@@ -951,6 +951,33 @@ fn ftp_stream(
     Box::pin(stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|item| (item, receiver))
     }))
+}
+
+/// Upper bound on protobuf framing per `FtpEntry` (tags, varints, kind, size, modified).
+const ENTRY_WIRE_OVERHEAD: usize = 32;
+
+/// Splits listing entries so each `FtpEntries` message stays within `MAX_BODY_CHUNK`
+/// (well below the server's `2 * MAX_BODY_CHUNK` encoding limit) and `ENTRIES_PER_MESSAGE`.
+fn entry_batches(entries: &[FtpEntry]) -> Vec<&[FtpEntry]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0_usize;
+    for (index, entry) in entries.iter().enumerate() {
+        let size = entry.name.len().saturating_add(ENTRY_WIRE_OVERHEAD);
+        let count = index - start;
+        if count > 0
+            && (count >= ENTRIES_PER_MESSAGE || bytes.saturating_add(size) > MAX_BODY_CHUNK)
+        {
+            batches.push(&entries[start..index]);
+            start = index;
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(size);
+    }
+    if start < entries.len() {
+        batches.push(&entries[start..]);
+    }
+    batches
 }
 
 fn wire_entry(entry: &FtpEntry) -> seal_proto::v1::FtpEntry {

@@ -24,7 +24,7 @@ use rustls::pki_types::ServerName;
 use seal_format::policy::FtpsTls;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -38,9 +38,6 @@ use crate::ftps::reply::{self, Reply, ReplyError};
 
 /// The longest path an operation may name, in bytes.
 pub const MAX_PATH: usize = 1024;
-
-/// The largest listing seal reads.
-const MAX_LISTING_BYTES: usize = 16 * 1024 * 1024;
 
 /// The most entries a listing may have.
 const MAX_ENTRIES: usize = 100_000;
@@ -118,14 +115,14 @@ impl FtpOperation {
 }
 
 /// Refuses an operation whose paths could not be sent as they are: each goes on the
-/// control connection as part of a command, so a line end in one would be another
-/// command.
+/// control connection as part of a command, so a line end or control character in one
+/// could inject another command or flag.
 ///
 /// # Errors
 ///
-/// [`ErrorCode::BadRequest`] if a path is empty (but a listing's), longer than
-/// [`MAX_PATH`] bytes, or holds a line end or NUL, or if a listing's path starts with
-/// `-`, which some servers read as `ls` options.
+/// [`ErrorCode::BadRequest`] if a path is empty or blank (but a listing's), longer than
+/// [`MAX_PATH`] bytes, or holds a control character, or if a listing's path starts with
+/// `-` (after any leading whitespace), which some servers read as `ls` options.
 pub fn check_operation(operation: &FtpOperation) -> Result<(), BrokerError> {
     let bad = |detail| Err(BrokerError::new(ErrorCode::BadRequest, detail));
     let mut paths = vec![operation.path()];
@@ -134,12 +131,12 @@ pub fn check_operation(operation: &FtpOperation) -> Result<(), BrokerError> {
         if path.len() > MAX_PATH {
             return bad("a path is longer than 1024 bytes");
         }
-        if path.contains(['\r', '\n', '\0']) {
-            return bad("a path holds a line end or NUL");
+        if path.chars().any(char::is_control) {
+            return bad("a path holds a control character");
         }
     }
     match operation {
-        FtpOperation::List(path) if path.starts_with('-') => {
+        FtpOperation::List(path) if path.trim_start().starts_with('-') => {
             bad("a listing's path cannot start with -")
         }
         FtpOperation::List(_) => Ok(()),
@@ -149,7 +146,7 @@ pub fn check_operation(operation: &FtpOperation) -> Result<(), BrokerError> {
 }
 
 fn paths_empty(operation: &FtpOperation) -> bool {
-    operation.path().is_empty() || operation.to().is_some_and(str::is_empty)
+    operation.path().trim().is_empty() || operation.to().is_some_and(|to| to.trim().is_empty())
 }
 
 /// What an operation came to.
@@ -167,7 +164,7 @@ pub enum FtpOutcome {
 pub struct FtpSession {
     pub(crate) host: String,
     pub(crate) port: u16,
-    pub(crate) user: String,
+    pub(crate) user: Option<Zeroizing<String>>,
     pub(crate) password: Option<Zeroizing<String>>,
     pub(crate) implicit_tls: bool,
     pub(crate) tls: FtpsTls,
@@ -176,6 +173,8 @@ pub struct FtpSession {
     pub(crate) connect_timeout: Duration,
     pub(crate) idle_timeout: Duration,
     pub(crate) max_session: Duration,
+    pub(crate) buffer_cap: usize,
+    pub(crate) buffers: Arc<Semaphore>,
     pub(crate) client: Arc<HttpClient>,
     pub(crate) audit: Arc<dyn AuditSink>,
     pub(crate) record: Option<AuditRecord>,
@@ -188,7 +187,6 @@ impl std::fmt::Debug for FtpSession {
         f.debug_struct("FtpSession")
             .field("host", &self.host)
             .field("port", &self.port)
-            .field("user", &self.user)
             .field("operation", &self.operation)
             .finish_non_exhaustive()
     }
@@ -371,28 +369,43 @@ impl FtpSession {
     async fn drive<C, S>(
         &mut self,
         caller: &mut C,
-        stop: Pin<&mut S>,
+        mut stop: Pin<&mut S>,
         progress: &mut Progress,
     ) -> Result<FtpOutcome, BrokerError>
     where
         C: AsyncRead + AsyncWrite + Unpin + Send,
         S: Future<Output = ()> + Send + ?Sized,
     {
+        let user = self
+            .user
+            .take()
+            .ok_or_else(|| BrokerError::new(ErrorCode::Internal, "the session has no user"))?;
         let password = self
             .password
             .take()
             .ok_or_else(|| BrokerError::new(ErrorCode::Internal, "the session has no password"))?;
-        progress.contacted = true;
         // Everything up to the login has the connection's deadline: a server that goes
         // quiet would otherwise hold the session, and the password, as long as it likes.
-        let mut control = tokio::time::timeout(self.connect_timeout, self.log_in(password))
-            .await
-            .map_err(|_| {
-                BrokerError::new(
-                    ErrorCode::UpstreamTimeout,
-                    "the FTP server did not log in in time",
-                )
-            })??;
+        let logged_in = tokio::select! {
+            biased;
+            () = stop.as_mut() => {
+                progress.stopped = true;
+                return Err(BrokerError::new(
+                    ErrorCode::UpstreamReset,
+                    "the caller went away before the login ended",
+                ));
+            }
+            result = tokio::time::timeout(
+                self.connect_timeout,
+                self.log_in(user, password, progress),
+            ) => result,
+        };
+        let mut control = logged_in.map_err(|_| {
+            BrokerError::new(
+                ErrorCode::UpstreamTimeout,
+                "the FTP server did not log in in time",
+            )
+        })??;
         control.wait = self.idle_timeout;
         let result = tokio::time::timeout(
             self.max_session,
@@ -411,16 +424,24 @@ impl FtpSession {
         {
             progress.reply = control.last;
         }
-        control.quit().await;
+        if !progress.stopped {
+            control.quit().await;
+        }
         result
     }
 
     /// Connects, starts TLS, checks the certificate and logs in.
-    async fn log_in(&self, password: Zeroizing<String>) -> Result<Control, BrokerError> {
+    async fn log_in(
+        &self,
+        user: Zeroizing<String>,
+        password: Zeroizing<String>,
+        progress: &mut Progress,
+    ) -> Result<Control, BrokerError> {
         let addresses = self
             .client
             .permitted_host_addresses(&self.host, self.port, self.allow_private)
             .await?;
+        progress.contacted = true;
         let (stream, permit) = self.connect_any(&addresses).await?;
         let peer = stream
             .peer_addr()
@@ -491,10 +512,16 @@ impl FtpSession {
             }
         }
 
-        let user = control.command(&format!("USER {}", self.user)).await?;
-        match user.code {
+        let mut user_line = Zeroizing::new(Vec::with_capacity(user.len() + 5));
+        user_line.extend_from_slice(b"USER ");
+        user_line.extend_from_slice(user.as_bytes());
+        drop(user);
+        control.send(&user_line).await?;
+        drop(user_line);
+        let user_reply = control.reply().await?;
+        match user_reply.code {
             // Logged in already: the password is not needed, and not sent.
-            230 => {}
+            230 => drop(password),
             331 => {
                 let mut line = Zeroizing::new(Vec::with_capacity(password.len() + 5));
                 line.extend_from_slice(b"PASS ");
@@ -512,6 +539,7 @@ impl FtpSession {
                 }
             }
             code => {
+                drop(password);
                 return Err(BrokerError::with_reply(
                     ErrorCode::FtpAuthFailed,
                     "the FTP server did not accept the user",
@@ -600,6 +628,56 @@ impl FtpSession {
         Ok(())
     }
 
+    /// Runs an operation step, aborting promptly if `stop` resolves.
+    async fn cancellable<S, T, F>(
+        mut stop: Pin<&mut S>,
+        progress: &mut Progress,
+        detail: &'static str,
+        future: F,
+    ) -> Result<T, BrokerError>
+    where
+        S: Future<Output = ()> + Send + ?Sized,
+        F: Future<Output = Result<T, BrokerError>>,
+    {
+        tokio::select! {
+            biased;
+            () = stop.as_mut() => {
+                progress.stopped = true;
+                Err(BrokerError::new(ErrorCode::UpstreamReset, detail))
+            }
+            result = future => result,
+        }
+    }
+
+    async fn buffer_permit<S>(
+        &self,
+        stop: Pin<&mut S>,
+        progress: &mut Progress,
+    ) -> Result<OwnedSemaphorePermit, BrokerError>
+    where
+        S: Future<Output = ()> + Send + ?Sized,
+    {
+        let acquire = async {
+            tokio::time::timeout(
+                self.connect_timeout,
+                Arc::clone(&self.buffers).acquire_owned(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| {
+                BrokerError::new(ErrorCode::LimitExceeded, "too many requests are buffering")
+            })
+        };
+        Self::cancellable(
+            stop,
+            progress,
+            "the caller went away before the listing started",
+            acquire,
+        )
+        .await
+    }
+
     async fn operate<C, S>(
         &mut self,
         control: &mut Control,
@@ -612,9 +690,13 @@ impl FtpSession {
         S: Future<Output = ()> + Send + ?Sized,
     {
         let simple = |verb: &str, path: &str| format!("{verb} {path}");
+        let cancelled = "the caller went away before the operation ended";
         let outcome = match self.operation.clone() {
             FtpOperation::List(path) => {
-                let features = control.command("FEAT").await?;
+                let _buffer_permit = self.buffer_permit(stop.as_mut(), progress).await?;
+                let features =
+                    Self::cancellable(stop.as_mut(), progress, cancelled, control.command("FEAT"))
+                        .await?;
                 let mlsd = features.code == 211 && reply::offers_mlsd(&features);
                 let verb = if mlsd { "MLSD" } else { "LIST" };
                 let command = if path.is_empty() {
@@ -622,76 +704,107 @@ impl FtpSession {
                 } else {
                     simple(verb, &path)
                 };
-                let data = self.open_data(control, &command).await?;
+                let data = Self::cancellable(
+                    stop.as_mut(),
+                    progress,
+                    cancelled,
+                    self.open_data(control, &command),
+                )
+                .await?;
                 self.mark_opened()?;
-                let listing = self.read_listing(data, progress).await?;
-                self.complete(control, progress).await?;
-                let entries = if mlsd {
-                    listing::mlsd(&listing)
-                } else {
-                    listing::list(&listing)
-                };
-                if entries.len() > MAX_ENTRIES {
-                    return Err(BrokerError::new(
-                        ErrorCode::ResponseTooLarge,
-                        "the listing has too many entries",
-                    ));
-                }
+                let entries = self
+                    .read_listing(data, mlsd, stop.as_mut(), progress)
+                    .await?;
+                self.complete(control, stop.as_mut(), progress).await?;
                 FtpOutcome::Listing(entries)
             }
             FtpOperation::Get(path) => {
-                let data = self.open_data(control, &simple("RETR", &path)).await?;
+                let data = Self::cancellable(
+                    stop.as_mut(),
+                    progress,
+                    cancelled,
+                    self.open_data(control, &simple("RETR", &path)),
+                )
+                .await?;
                 self.mark_opened()?;
                 self.download(data, caller, stop.as_mut(), progress).await?;
-                self.complete(control, progress).await?;
+                self.complete(control, stop.as_mut(), progress).await?;
                 FtpOutcome::Done
             }
             FtpOperation::Put(path) => {
-                let data = self.open_data(control, &simple("STOR", &path)).await?;
+                let data = Self::cancellable(
+                    stop.as_mut(),
+                    progress,
+                    cancelled,
+                    self.open_data(control, &simple("STOR", &path)),
+                )
+                .await?;
                 self.mark_opened()?;
                 self.upload(data, caller, stop.as_mut(), progress).await?;
-                self.complete(control, progress).await?;
+                self.complete(control, stop.as_mut(), progress).await?;
                 FtpOutcome::Done
             }
             FtpOperation::Delete(path) => {
-                let reply = control
-                    .expect(&simple("DELE", &path), "the FTP server did not delete")
-                    .await?;
+                let reply = Self::cancellable(
+                    stop.as_mut(),
+                    progress,
+                    cancelled,
+                    control.expect(&simple("DELE", &path), "the FTP server did not delete"),
+                )
+                .await?;
                 progress.reply = Some(reply.code);
                 self.mark_opened()?;
                 FtpOutcome::Done
             }
             FtpOperation::Mkdir(path) => {
-                let reply = control
-                    .expect(
+                let reply = Self::cancellable(
+                    stop.as_mut(),
+                    progress,
+                    cancelled,
+                    control.expect(
                         &simple("MKD", &path),
                         "the FTP server did not make the directory",
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 progress.reply = Some(reply.code);
                 self.mark_opened()?;
                 FtpOutcome::Done
             }
             FtpOperation::Rmdir(path) => {
-                let reply = control
-                    .expect(
+                let reply = Self::cancellable(
+                    stop.as_mut(),
+                    progress,
+                    cancelled,
+                    control.expect(
                         &simple("RMD", &path),
                         "the FTP server did not remove the directory",
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 progress.reply = Some(reply.code);
                 self.mark_opened()?;
                 FtpOutcome::Done
             }
             FtpOperation::Rename { from, to } => {
-                let reply = control.command(&simple("RNFR", &from)).await?;
+                let reply = Self::cancellable(
+                    stop.as_mut(),
+                    progress,
+                    cancelled,
+                    control.command(&simple("RNFR", &from)),
+                )
+                .await?;
                 if reply.code != 350 {
                     progress.reply = Some(reply.code);
                     return Err(refused("the FTP server did not rename", &reply));
                 }
-                let reply = control
-                    .expect(&simple("RNTO", &to), "the FTP server did not rename")
-                    .await?;
+                let reply = Self::cancellable(
+                    stop.as_mut(),
+                    progress,
+                    cancelled,
+                    control.expect(&simple("RNTO", &to), "the FTP server did not rename"),
+                )
+                .await?;
                 progress.reply = Some(reply.code);
                 self.mark_opened()?;
                 FtpOutcome::Done
@@ -772,12 +885,22 @@ impl FtpSession {
     }
 
     /// The server's final reply to a transfer: done, or why not.
-    async fn complete(
+    async fn complete<S>(
         &self,
         control: &mut Control,
+        stop: Pin<&mut S>,
         progress: &mut Progress,
-    ) -> Result<(), BrokerError> {
-        let reply = control.reply().await?;
+    ) -> Result<(), BrokerError>
+    where
+        S: Future<Output = ()> + Send + ?Sized,
+    {
+        let reply = Self::cancellable(
+            stop,
+            progress,
+            "the caller went away before the transfer completed",
+            control.reply(),
+        )
+        .await?;
         progress.reply = Some(reply.code);
         if reply.is_completion() {
             Ok(())
@@ -789,24 +912,61 @@ impl FtpSession {
         }
     }
 
-    async fn read_listing(
+    async fn read_listing<S>(
         &self,
         data: (TlsStream<TcpStream>, OwnedSemaphorePermit),
+        mlsd: bool,
+        mut stop: Pin<&mut S>,
         progress: &mut Progress,
-    ) -> Result<String, BrokerError> {
+    ) -> Result<Vec<FtpEntry>, BrokerError>
+    where
+        S: Future<Output = ()> + Send + ?Sized,
+    {
         let (mut stream, _permit) = data;
-        let mut listing = Vec::new();
+        let mut entries = Vec::new();
+        let mut line_buf = Vec::new();
+        let mut total_bytes: usize = 0;
         let mut buffer = vec![0; 64 * 1024];
+        let parse = if mlsd {
+            listing::parse_mlsd_line
+        } else {
+            listing::parse_list_line
+        };
+        let push_line = |raw: &[u8], entries: &mut Vec<FtpEntry>| -> Result<(), BrokerError> {
+            let text = String::from_utf8_lossy(raw);
+            if let Some(entry) = parse(&text) {
+                if entries.len() >= MAX_ENTRIES {
+                    return Err(BrokerError::new(
+                        ErrorCode::ResponseTooLarge,
+                        "the listing has too many entries",
+                    ));
+                }
+                entries.push(entry);
+            }
+            Ok(())
+        };
         loop {
-            match tokio::time::timeout(self.idle_timeout, stream.read(&mut buffer)).await {
+            let read = tokio::select! {
+                biased;
+                () = stop.as_mut() => {
+                    progress.stopped = true;
+                    return Err(BrokerError::new(
+                        ErrorCode::UpstreamReset,
+                        "the caller went away before the listing ended",
+                    ));
+                }
+                read = tokio::time::timeout(self.idle_timeout, stream.read(&mut buffer)) => read,
+            };
+            match read {
                 Err(_) => {
                     return Err(BrokerError::new(
                         ErrorCode::UpstreamTimeout,
                         "the FTP server sent nothing in time",
                     ));
                 }
+                // TLS close_notify proves the server ended the listing rather than a
+                // network attacker truncating the TCP stream.
                 Ok(Ok(0)) => break,
-                Ok(Err(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Ok(Err(_)) => {
                     return Err(BrokerError::new(
                         ErrorCode::UpstreamReset,
@@ -815,18 +975,48 @@ impl FtpSession {
                 }
                 Ok(Ok(read)) => {
                     progress.server_to_caller += read as u64;
-                    if listing.len() + read > MAX_LISTING_BYTES {
+                    total_bytes = total_bytes.saturating_add(read);
+                    if total_bytes > self.buffer_cap {
                         return Err(BrokerError::new(
                             ErrorCode::ResponseTooLarge,
                             "the listing is too large",
                         ));
                     }
-                    listing.extend_from_slice(&buffer[..read]);
+                    let mut rest = &buffer[..read];
+                    while let Some(newline) = rest.iter().position(|byte| *byte == b'\n') {
+                        let piece = &rest[..newline];
+                        if line_buf.len().saturating_add(piece.len()) > listing::MAX_LINE_BYTES {
+                            return Err(BrokerError::new(
+                                ErrorCode::ResponseTooLarge,
+                                "a listing line is too long",
+                            ));
+                        }
+                        if line_buf.is_empty() {
+                            push_line(piece, &mut entries)?;
+                        } else {
+                            line_buf.extend_from_slice(piece);
+                            push_line(&line_buf, &mut entries)?;
+                            line_buf.clear();
+                        }
+                        rest = &rest[newline + 1..];
+                    }
+                    if !rest.is_empty() {
+                        if line_buf.len().saturating_add(rest.len()) > listing::MAX_LINE_BYTES {
+                            return Err(BrokerError::new(
+                                ErrorCode::ResponseTooLarge,
+                                "a listing line is too long",
+                            ));
+                        }
+                        line_buf.extend_from_slice(rest);
+                    }
                 }
             }
         }
+        if !line_buf.is_empty() {
+            push_line(&line_buf, &mut entries)?;
+        }
         close(stream, self.idle_timeout).await;
-        Ok(String::from_utf8_lossy(&listing).into_owned())
+        Ok(entries)
     }
 
     async fn download<C, S>(
@@ -862,10 +1052,9 @@ impl FtpSession {
                         "the FTP server sent nothing in time",
                     ));
                 }
-                // A server that closes without TLS's close_notify still says with its
-                // reply whether the file was all sent.
+                // TLS close_notify proves the server ended the file rather than a
+                // network attacker truncating the TCP stream.
                 Ok(Ok(0)) => break,
-                Ok(Err(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Ok(Err(_)) => {
                     return Err(BrokerError::new(
                         ErrorCode::UpstreamReset,
@@ -1005,9 +1194,14 @@ async fn drain(stream: &mut TlsStream<TcpStream>) {
     }
 }
 
-/// Whether `value` can be sent as an FTP command's argument: no line end or NUL.
+/// Whether `value` can be sent as an FTP password: no line end or NUL.
 pub(crate) fn sendable(value: &str) -> bool {
     !value.contains(['\r', '\n', '\0'])
+}
+
+/// Whether `value` can be sent as an FTP username: no control characters.
+pub(crate) fn sendable_user(value: &str) -> bool {
+    !value.chars().any(char::is_control)
 }
 
 #[cfg(test)]
@@ -1048,7 +1242,19 @@ mod tests {
         bad(FtpOperation::Mkdir("x".repeat(MAX_PATH + 1)));
         ok(FtpOperation::Mkdir("x".repeat(MAX_PATH)));
         bad(FtpOperation::List("-R".to_owned()));
+        bad(FtpOperation::List(" -R".to_owned()));
+        bad(FtpOperation::List("   -la".to_owned()));
+        bad(FtpOperation::List("\t-R".to_owned()));
+        bad(FtpOperation::Get("   ".to_owned()));
+        bad(FtpOperation::Get("a\x1bb".to_owned()));
+        bad(FtpOperation::Rename {
+            from: "a".to_owned(),
+            to: "  ".to_owned(),
+        });
         assert!(sendable("ingest"));
         assert!(!sendable("ingest\r\nDELE x"));
+        assert!(sendable_user("ingest"));
+        assert!(!sendable_user("ingest\t"));
+        assert!(!sendable_user("ingest\x1b"));
     }
 }

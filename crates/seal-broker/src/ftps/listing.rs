@@ -29,15 +29,23 @@ pub struct FtpEntry {
     pub modified: Option<u64>,
 }
 
+/// The longest line a listing may have, in bytes. Any valid path is at most 1024 bytes,
+/// so a line over this is either malformed or hostile; bounding it also keeps every
+/// entry well under a single gRPC message.
+pub(crate) const MAX_LINE_BYTES: usize = 4096;
+
 /// The entries of an `MLSD` listing. The directory itself and its parent are left out,
 /// and so is a line that cannot be read.
+#[cfg(test)]
 pub(crate) fn mlsd(listing: &str) -> Vec<FtpEntry> {
-    listing.lines().filter_map(mlsd_line).collect()
+    listing.lines().filter_map(parse_mlsd_line).collect()
 }
 
+/// Parses one line of an `MLSD` listing.
+///
 /// `fact=value;fact=value; name`: facts, a space, and the name, which may hold spaces
 /// and semicolons.
-fn mlsd_line(line: &str) -> Option<FtpEntry> {
+pub(crate) fn parse_mlsd_line(line: &str) -> Option<FtpEntry> {
     let line = line.strip_suffix('\r').unwrap_or(line);
     let (facts, name) = line.split_once(' ')?;
     if name.is_empty() || name == "." || name == ".." {
@@ -109,26 +117,33 @@ fn days_in_month(year: u64, month: u64) -> u64 {
     }
 }
 
-/// Days from 1970-01-01 to a date on or after it.
+/// Days from 1970-01-01 to a date on or after it, in constant time (Howard Hinnant's
+/// civil-to-days formula).
 fn days_from_epoch(year: u64, month: u64, day: u64) -> u64 {
-    let years: u64 = (1970..year)
-        .map(|y| if is_leap(y) { 366 } else { 365 })
-        .sum();
-    let months: u64 = (1..month).map(|m| days_in_month(year, m)).sum();
-    years + months + day - 1
+    let (y, m) = if month <= 2 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe) - 719_468
 }
 
 /// The entries of a `LIST` listing, in the Unix or the DOS form. A line in neither,
 /// such as `total 12`, is left out, and so are the directory itself and its parent.
+#[cfg(test)]
 pub(crate) fn list(listing: &str) -> Vec<FtpEntry> {
-    listing
-        .lines()
-        .filter_map(|line| {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            unix_line(line).or_else(|| dos_line(line))
-        })
-        .filter(|entry| entry.name != "." && entry.name != "..")
-        .collect()
+    listing.lines().filter_map(parse_list_line).collect()
+}
+
+/// Parses one line of a `LIST` listing, in the Unix or the DOS form.
+pub(crate) fn parse_list_line(line: &str) -> Option<FtpEntry> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let entry = unix_line(line).or_else(|| dos_line(line))?;
+    (entry.name != "." && entry.name != "..").then_some(entry)
 }
 
 /// The words of a line, each with where it starts.
@@ -156,9 +171,9 @@ fn unix_line(line: &str) -> Option<FtpEntry> {
         b'l' => FtpEntryKind::Link,
         _ => FtpEntryKind::Other,
     };
-    let words: Vec<(usize, &str)> = words(line).collect();
     // The date is a month name, a day, and a time or a year: find it, since the
-    // words before it vary.
+    // words before it vary. Only the prefix up to the start of the name is needed.
+    let words: Vec<(usize, &str)> = words(line).take(16).collect();
     let month = words.iter().position(|(_, word)| is_month(word))?;
     if month < 3 || month + 3 >= words.len() {
         return None;
@@ -186,10 +201,11 @@ fn is_month(word: &str) -> bool {
 
 /// `12-16-26  10:04PM       <DIR>          name`, or a size in place of `<DIR>`.
 fn dos_line(line: &str) -> Option<FtpEntry> {
-    let words: Vec<(usize, &str)> = words(line).collect();
-    let [(_, date), (_, time), (_, what), (name_start, _), ..] = words.as_slice() else {
-        return None;
-    };
+    let mut iter = words(line);
+    let (_, date) = iter.next()?;
+    let (_, time) = iter.next()?;
+    let (_, what) = iter.next()?;
+    let (name_start, _) = iter.next()?;
     let is_date = date.len() >= 8
         && date
             .bytes()
@@ -207,7 +223,7 @@ fn dos_line(line: &str) -> Option<FtpEntry> {
         )
     };
     Some(FtpEntry {
-        name: line[*name_start..].to_owned(),
+        name: line[name_start..].to_owned(),
         kind,
         size,
         modified: None,
@@ -260,6 +276,15 @@ mod tests {
         assert_eq!(timestamp("19700101000000"), Some(0));
         assert_eq!(timestamp("20261216220412"), Some(1_797_458_652));
         assert_eq!(timestamp("20240229235959"), Some(1_709_251_199));
+        assert_eq!(timestamp("99991231235959"), Some(253_402_300_799));
+        // Constant-time days_from_epoch matches day-by-day counting across leap years.
+        let mut expected_days = 0_u64;
+        for year in 1970..=2105 {
+            for month in 1..=12 {
+                assert_eq!(days_from_epoch(year, month, 1), expected_days);
+                expected_days += days_in_month(year, month);
+            }
+        }
         for invalid in [
             "20230229000000",
             "20261316000000",

@@ -116,6 +116,11 @@ fn split(line: &str) -> Option<(u16, u8, &str)> {
     }
 }
 
+/// The lowest port a passive data reply may name: well-known privileged ports are
+/// refused so a server cannot bounce a data connection onto another service (such as
+/// HTTPS on 443) sharing the same host.
+const MIN_PASSIVE_PORT: u16 = 1024;
+
 /// The port an `EPSV` reply (229) names, as `(|||port|)` (RFC 2428).
 pub(crate) fn extended_passive_port(reply: &Reply) -> Option<u16> {
     let text = reply.text();
@@ -129,7 +134,7 @@ pub(crate) fn extended_passive_port(reply: &Reply) -> Option<u16> {
     let fields: Vec<&str> = inner.split(delimiter).collect();
     // Empty, empty, empty, the port, empty: no protocol or address of its own.
     match fields.as_slice() {
-        ["", "", "", port, ""] => port.parse().ok().filter(|port| *port != 0),
+        ["", "", "", port, ""] => port.parse().ok().filter(|port| *port >= MIN_PASSIVE_PORT),
         _ => None,
     }
 }
@@ -151,7 +156,7 @@ pub(crate) fn passive_port(reply: &Reply) -> Option<u16> {
         return None;
     };
     let port = high * 256 + low;
-    (port != 0).then_some(port)
+    (port >= MIN_PASSIVE_PORT).then_some(port)
 }
 
 /// The facts an `MLSD` listing can give, if `FEAT` lists `MLST`.
@@ -246,8 +251,10 @@ mod tests {
             epsv("Entering Extended Passive Mode (|||31001|)"),
             Some(31001)
         );
-        assert_eq!(epsv("Extended Passive (!!!21!)"), Some(21));
-        // An address in the reply, or anything else, is not EPSV's form.
+        assert_eq!(epsv("Extended Passive (!!!1024!)"), Some(1024));
+        // Privileged ports (< 1024), addresses, and malformed replies are refused.
+        assert_eq!(epsv("Extended Passive (!!!21!)"), None);
+        assert_eq!(epsv("Extended Passive (|||443|)"), None);
         assert_eq!(epsv("(|1|10.0.0.1|31001|)"), None);
         assert_eq!(epsv("(|||0|)"), None);
         assert_eq!(epsv("(|||70000|)"), None);
@@ -259,11 +266,13 @@ mod tests {
             pasv("Entering Passive Mode (127,0,0,1,121,25)."),
             Some(121 * 256 + 25)
         );
-        // The address is ignored, wherever it points.
+        // The address is ignored, wherever it points; privileged ports are refused.
         assert_eq!(
-            pasv("Entering Passive Mode (169,254,169,254,0,80)"),
-            Some(80)
+            pasv("Entering Passive Mode (169,254,169,254,4,0)"),
+            Some(1024)
         );
+        assert_eq!(pasv("Entering Passive Mode (169,254,169,254,0,80)"), None);
+        assert_eq!(pasv("Entering Passive Mode (127,0,0,1,1,187)"), None);
         assert_eq!(pasv("=10,0,0,1,4,1"), Some(1025));
         assert_eq!(pasv("(127,0,0,1,256,1)"), None);
         assert_eq!(pasv("(127,0,0,1,0,0)"), None);

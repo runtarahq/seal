@@ -145,13 +145,13 @@ coming from inside. `deny_cidrs` wins over both.
 
 | Setting | Default | |
 |---|---|---|
-| `pools.max_upstream_connections` | `1024` | At the limit, an idle connection is closed to make room |
+| `pools.max_upstream_connections` | `1024` | At the limit, an idle connection is closed to make room. Each active FTPS transfer or listing holds two (control and data), so keep this at least twice the peak concurrent FTPS operations plus headroom for other upstreams |
 | `pools.max_idle_per_host` | `8` | |
 | `pools.idle_timeout` | `90s` | |
 | `limits.max_concurrent_streams` | `512` | Past this, `LIMIT_EXCEEDED` |
 | `limits.per_stream_buffer` | `256KiB` | Also sets HTTP/2 windows |
 | `limits.max_concurrent_buffered` | `64` | Requests holding a capped buffer |
-| `limits.buffer_cap` | `1MiB` | The largest buffered body or sealed response |
+| `limits.buffer_cap` | `1MiB` | The largest buffered body, sealed response or FTPS listing |
 | `limits.max_head` | `256KiB` | The largest request head, including envelopes |
 | `limits.max_caller_connections` | `256` | |
 | `limits.idle_timeout` | `60s` | No bytes in either direction. Also how long a caller may leave a piece of a streamed response untaken, after which the stream ends and its audit record is written. An SSH command is held to the server answering keepalives instead, every 15 seconds, three missed in a row ending it |

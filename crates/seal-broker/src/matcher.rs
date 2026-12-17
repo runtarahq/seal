@@ -844,6 +844,29 @@ pub fn postgres_terms(
     }
     let terms =
         terms.ok_or_else(|| BrokerError::new(ErrorCode::PolicyDenied, "nothing logs in"))?;
+    // Companions (such as a sealed user) must agree on how the server is verified.
+    for (other_field, &rule_index) in &plan.rules {
+        let other = policies
+            .get(other_field)
+            .and_then(|policy| policy.rules.get(rule_index))
+            .ok_or_else(|| {
+                BrokerError::for_field(
+                    ErrorCode::Internal,
+                    "a matched rule is missing",
+                    other_field,
+                )
+            })?;
+        let seal_format::policy::Destination::Postgres { tls: other_tls, .. } = &other.destination
+        else {
+            return Err(denied(
+                "this rule is not for a Postgres server",
+                other_field,
+            ));
+        };
+        if *other_tls != terms.tls {
+            return Err(denied("rules disagree on TLS", other_field));
+        }
+    }
     Ok(terms)
 }
 
@@ -905,6 +928,29 @@ pub fn ssh_terms(
         Inject::SshPassword {} => SshLogin::Password(field.clone()),
         _ => return Err(denied("this rule does not log in to SSH", field)),
     };
+    // Companions (such as a sealed user) must agree on the pinned host keys.
+    for (other_field, &rule_index) in &plan.rules {
+        let other = policies
+            .get(other_field)
+            .and_then(|policy| policy.rules.get(rule_index))
+            .ok_or_else(|| {
+                BrokerError::for_field(
+                    ErrorCode::Internal,
+                    "a matched rule is missing",
+                    other_field,
+                )
+            })?;
+        let seal_format::policy::Destination::Ssh {
+            host_keys: other_keys,
+            ..
+        } = &other.destination
+        else {
+            return Err(denied("this rule is not for an SSH server", other_field));
+        };
+        if other_keys != host_keys {
+            return Err(denied("rules disagree on SSH host keys", other_field));
+        }
+    }
     Ok(SshTerms {
         user: user.clone(),
         host_keys: host_keys.clone(),
@@ -963,6 +1009,35 @@ pub fn ftps_terms(
     };
     if !matches!(injection.inject, Inject::FtpPassword {}) {
         return Err(denied("this rule does not log in to FTPS", field));
+    }
+    // Every matched rule, including a sealed companion such as the user, must agree on
+    // how the server is verified: anyone can seal a password rule with a pin of their
+    // own, and must not be able to weaken a companion's verification.
+    for (other_field, &rule_index) in &plan.rules {
+        let other = policies
+            .get(other_field)
+            .and_then(|policy| policy.rules.get(rule_index))
+            .ok_or_else(|| {
+                BrokerError::for_field(
+                    ErrorCode::Internal,
+                    "a matched rule is missing",
+                    other_field,
+                )
+            })?;
+        let seal_format::policy::Destination::Ftps {
+            implicit_tls: other_implicit,
+            tls: other_tls,
+            ..
+        } = &other.destination
+        else {
+            return Err(denied("this rule is not for an FTPS server", other_field));
+        };
+        if other_implicit != implicit_tls || other_tls != tls {
+            return Err(denied(
+                "rules disagree on FTPS TLS verification",
+                other_field,
+            ));
+        }
     }
     Ok(FtpsTerms {
         user: user.clone(),
