@@ -5,11 +5,13 @@
 //! existing secret goes. `docs/policy.md` describes the schema.
 
 pub mod builder;
+mod ftps;
 mod ssh;
 #[cfg(test)]
 mod tests;
 mod validate;
 
+pub use ftps::{FtpsTls, SpkiPin};
 pub use ssh::SshHostKey;
 
 use std::collections::BTreeMap;
@@ -421,6 +423,20 @@ pub enum Destination {
         /// can change its key without the value being sealed again.
         host_keys: Vec<SshHostKey>,
     },
+    /// An FTP server, over TLS.
+    Ftps {
+        /// The exact host.
+        host: Host,
+        /// The exact port.
+        port: u16,
+        /// The user a session logs in as.
+        user: Part,
+        /// Whether TLS starts as the connection opens (implicit FTPS, usually port 990),
+        /// rather than with `AUTH TLS` (explicit FTPS, usually port 21).
+        implicit_tls: bool,
+        /// How the server's certificate is verified.
+        tls: FtpsTls,
+    },
 }
 
 impl Destination {
@@ -429,7 +445,7 @@ impl Destination {
     pub fn effective_port(&self) -> u16 {
         match self {
             Self::Http { scheme, port, .. } => port.unwrap_or_else(|| scheme.default_port()),
-            Self::Postgres { port, .. } | Self::Ssh { port, .. } => *port,
+            Self::Postgres { port, .. } | Self::Ssh { port, .. } | Self::Ftps { port, .. } => *port,
         }
     }
 }
@@ -477,11 +493,70 @@ struct RawDestination {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     user: Option<Part>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tls: Option<PgTls>,
+    tls: Option<RawTls>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     allow_replication: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_keys: Option<Vec<SshHostKey>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    implicit_tls: Option<bool>,
+}
+
+/// `tls` as written, for any scheme that has it: each takes the options it allows.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum RawTls {
+    VerifyFull,
+    Ca(String),
+    Unverified,
+    Plaintext,
+    Pin(Vec<SpkiPin>),
+}
+
+impl From<PgTls> for RawTls {
+    fn from(tls: PgTls) -> Self {
+        match tls {
+            PgTls::VerifyFull => Self::VerifyFull,
+            PgTls::Ca(ca) => Self::Ca(ca),
+            PgTls::Unverified => Self::Unverified,
+            PgTls::Plaintext => Self::Plaintext,
+        }
+    }
+}
+
+impl From<FtpsTls> for RawTls {
+    fn from(tls: FtpsTls) -> Self {
+        match tls {
+            FtpsTls::VerifyFull => Self::VerifyFull,
+            FtpsTls::Ca(ca) => Self::Ca(ca),
+            FtpsTls::Pin(pins) => Self::Pin(pins),
+        }
+    }
+}
+
+impl RawTls {
+    fn postgres(self) -> Result<PgTls, FormatError> {
+        match self {
+            Self::VerifyFull => Ok(PgTls::VerifyFull),
+            Self::Ca(ca) => Ok(PgTls::Ca(ca)),
+            Self::Unverified => Ok(PgTls::Unverified),
+            Self::Plaintext => Ok(PgTls::Plaintext),
+            Self::Pin(_) => Err(FormatError::InvalidPolicy(
+                "a Postgres destination cannot pin a certificate",
+            )),
+        }
+    }
+
+    fn ftps(self) -> Result<FtpsTls, FormatError> {
+        match self {
+            Self::VerifyFull => Ok(FtpsTls::VerifyFull),
+            Self::Ca(ca) => Ok(FtpsTls::Ca(ca)),
+            Self::Pin(pins) => Ok(FtpsTls::Pin(pins)),
+            Self::Unverified | Self::Plaintext => Err(FormatError::InvalidPolicy(
+                "an FTPS destination always verifies the server",
+            )),
+        }
+    }
 }
 
 impl TryFrom<RawDestination> for Destination {
@@ -502,6 +577,11 @@ impl TryFrom<RawDestination> for Destination {
                         "a Postgres destination has SSH options",
                     ));
                 }
+                if raw.implicit_tls.is_some() {
+                    return Err(FormatError::InvalidPolicy(
+                        "a Postgres destination has FTPS options",
+                    ));
+                }
                 return Ok(Self::Postgres {
                     host: raw.host,
                     port: raw.port.ok_or(FormatError::InvalidPolicy(
@@ -511,7 +591,7 @@ impl TryFrom<RawDestination> for Destination {
                     user: raw.user.ok_or(FormatError::InvalidPolicy(
                         "a Postgres destination needs a user",
                     ))?,
-                    tls: raw.tls.unwrap_or_default(),
+                    tls: raw.tls.map_or(Ok(PgTls::VerifyFull), RawTls::postgres)?,
                     allow_replication: raw.allow_replication.unwrap_or(false),
                 });
             }
@@ -526,6 +606,11 @@ impl TryFrom<RawDestination> for Destination {
                         "an SSH destination has Postgres options",
                     ));
                 }
+                if raw.implicit_tls.is_some() {
+                    return Err(FormatError::InvalidPolicy(
+                        "an SSH destination has FTPS options",
+                    ));
+                }
                 return Ok(Self::Ssh {
                     host: raw.host,
                     port: raw.port.ok_or(FormatError::InvalidPolicy(
@@ -537,6 +622,34 @@ impl TryFrom<RawDestination> for Destination {
                     host_keys: raw.host_keys.ok_or(FormatError::InvalidPolicy(
                         "an SSH destination needs its host keys",
                     ))?,
+                });
+            }
+            "ftps" => {
+                if raw.path_prefix.is_some() || raw.path.is_some() {
+                    return Err(FormatError::InvalidPolicy(
+                        "an FTPS destination has no path prefix",
+                    ));
+                }
+                if raw.databases.is_some() || raw.allow_replication.is_some() {
+                    return Err(FormatError::InvalidPolicy(
+                        "an FTPS destination has Postgres options",
+                    ));
+                }
+                if raw.host_keys.is_some() {
+                    return Err(FormatError::InvalidPolicy(
+                        "an FTPS destination has SSH options",
+                    ));
+                }
+                return Ok(Self::Ftps {
+                    host: raw.host,
+                    port: raw.port.ok_or(FormatError::InvalidPolicy(
+                        "an FTPS destination needs a port",
+                    ))?,
+                    user: raw.user.ok_or(FormatError::InvalidPolicy(
+                        "an FTPS destination needs a user",
+                    ))?,
+                    implicit_tls: raw.implicit_tls.unwrap_or(false),
+                    tls: raw.tls.map_or(Ok(FtpsTls::VerifyFull), RawTls::ftps)?,
                 });
             }
             _ => return Err(FormatError::InvalidPolicy("unknown scheme")),
@@ -553,6 +666,11 @@ impl TryFrom<RawDestination> for Destination {
         if raw.host_keys.is_some() {
             return Err(FormatError::InvalidPolicy(
                 "an HTTP destination has SSH options",
+            ));
+        }
+        if raw.implicit_tls.is_some() {
+            return Err(FormatError::InvalidPolicy(
+                "an HTTP destination has FTPS options",
             ));
         }
         Ok(Self::Http {
@@ -585,6 +703,7 @@ impl From<Destination> for RawDestination {
                 tls: None,
                 allow_replication: None,
                 host_keys: None,
+                implicit_tls: None,
             },
             Destination::Postgres {
                 host,
@@ -603,9 +722,10 @@ impl From<Destination> for RawDestination {
                 databases: (!databases.is_empty()).then_some(databases),
                 user: Some(user),
                 // The default is left out, so a policy has one canonical form.
-                tls: (tls != PgTls::VerifyFull).then_some(tls),
+                tls: (tls != PgTls::VerifyFull).then(|| tls.into()),
                 allow_replication: allow_replication.then_some(true),
                 host_keys: None,
+                implicit_tls: None,
             },
             Destination::Ssh {
                 host,
@@ -623,6 +743,27 @@ impl From<Destination> for RawDestination {
                 tls: None,
                 allow_replication: None,
                 host_keys: Some(host_keys),
+                implicit_tls: None,
+            },
+            Destination::Ftps {
+                host,
+                port,
+                user,
+                implicit_tls,
+                tls,
+            } => Self {
+                scheme: "ftps".to_owned(),
+                host,
+                port: Some(port),
+                path_prefix: None,
+                path: None,
+                databases: None,
+                user: Some(user),
+                // The defaults are left out, so a policy has one canonical form.
+                tls: (tls != FtpsTls::VerifyFull).then(|| tls.into()),
+                allow_replication: None,
+                host_keys: None,
+                implicit_tls: implicit_tls.then_some(true),
             },
         }
     }
@@ -843,6 +984,9 @@ pub enum Inject {
     /// As the password of an SSH login. The server receives the password itself, so it
     /// goes only to a server holding one of the destination's host keys.
     SshPassword {},
+    /// As the password of an FTP login. The server receives the password itself, so it
+    /// goes only over TLS, to a server whose certificate the destination verifies.
+    FtpPassword {},
     /// Not used directly: another field's rule uses this value at this
     /// destination, and it may go nowhere else.
     Companion {
@@ -1099,4 +1243,7 @@ pub struct RuleLimits {
     /// The longest SSH session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_max_session_s: Option<u32>,
+    /// The longest FTPS session: one operation, such as a transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ftps_max_session_s: Option<u32>,
 }

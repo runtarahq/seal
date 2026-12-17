@@ -22,6 +22,7 @@ use seal_proto::v1::{
     KeysetRequest, SendHead, SendIn, SendOut, VerifyHead, VerifyIn, connect_in, connect_out,
     connect_ssh_in, connect_ssh_out, send_in, send_out, ssh_exit, verify_in,
 };
+use seal_proto::v1::{FtpHead, FtpIn, FtpOut, ftp_in, ftp_out};
 use seal_proto::{ERROR_CODE_METADATA, MAX_BODY_CHUNK};
 use tokio::net::{TcpStream, UnixStream};
 use tonic::transport::{Channel, Endpoint, Uri};
@@ -29,7 +30,8 @@ use tower::ServiceExt;
 
 use crate::AdmitRequest;
 use crate::{
-    Body, ConnectRequest, ErrorCode, Info, Mode, PgStream, PresignRequest, PublicKeyInfo,
+    Body, ConnectRequest, ErrorCode, FtpDone, FtpEntry, FtpEntryKind, FtpOperation, FtpReply,
+    FtpRequest, FtpStream, FtpTransfer, Info, Mode, PgStream, PresignRequest, PublicKeyInfo,
     SealClient, SealError, SendRequest, SendResponse, SshChannel, SshConnectRequest, SshExec,
     SshExecRequest, SshExit, SshExitFuture, SshStream, StopGuard, VerifyRequest, WrappedKey,
 };
@@ -771,6 +773,110 @@ impl SealClient for GrpcClient {
         })
     }
 
+    async fn ftp(&self, request: FtpRequest) -> Result<FtpReply, SealError> {
+        use seal_proto::v1::FtpOperation as Wire;
+        let FtpRequest {
+            keyset,
+            item,
+            sealed,
+            plain,
+            host,
+            port,
+            operation,
+        } = request;
+        let values = WireValues::new(&sealed, plain)?;
+        let (wire, path, to) = match operation {
+            FtpOperation::List(path) => (Wire::List, path, String::new()),
+            FtpOperation::Get(path) => (Wire::Get, path, String::new()),
+            FtpOperation::Put(path) => (Wire::Put, path, String::new()),
+            FtpOperation::Delete(path) => (Wire::Delete, path, String::new()),
+            FtpOperation::Rename { from, to } => (Wire::Rename, from, to),
+            FtpOperation::Mkdir(path) => (Wire::Mkdir, path, String::new()),
+            FtpOperation::Rmdir(path) => (Wire::Rmdir, path, String::new()),
+        };
+        let head = FtpIn {
+            f: Some(ftp_in::F::Head(FtpHead {
+                keyset: keyset.to_string(),
+                item: item.to_string(),
+                items: values.items,
+                sealed: values.sealed,
+                plain: values.plain,
+                host,
+                port: u32::from(port),
+                operation: wire as i32,
+                path,
+                to,
+            })),
+        };
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        // Data is never empty, so an empty message is the end of an upload's file.
+        let data = |data: Vec<u8>| FtpIn {
+            f: Some(if data.is_empty() {
+                ftp_in::F::End(seal_proto::v1::FtpEnd {})
+            } else {
+                ftp_in::F::Data(data)
+            }),
+        };
+        let outbound = session_outbound(head, receiver, data);
+        // seal answers once the server has taken the operation; a refusal before then is
+        // a status.
+        let (index, mut client) = self.ready().await?;
+        let mut inbound = match client.ftp(outbound).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                let error = status_error(&status);
+                self.forget(index, &error).await;
+                return Err(error);
+            }
+        };
+        if !matches!(wire, Wire::Get | Wire::Put) {
+            drop(sender);
+            let mut entries = Vec::new();
+            loop {
+                match inbound.message().await {
+                    Ok(Some(FtpOut { f: Some(part) })) => match part {
+                        ftp_out::F::Entries(more) => {
+                            entries.extend(more.entries.into_iter().map(client_entry));
+                        }
+                        ftp_out::F::Done(_) => {
+                            return Ok(if wire == Wire::List {
+                                FtpReply::Listing(entries)
+                            } else {
+                                FtpReply::Done
+                            });
+                        }
+                        ftp_out::F::Trailer(trailer) => return Err(trailer_error(&trailer)),
+                        ftp_out::F::Data(_) => {}
+                    },
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return Err(transport("the session ended without saying it was done"));
+                    }
+                    Err(status) => return Err(status_error(&status)),
+                }
+            }
+        }
+        let upload = wire == Wire::Put;
+        let (application, bridge_end) = tokio::io::duplex(crate::SESSION_BUFFER);
+        let (completed, done) = tokio::sync::oneshot::channel();
+        let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gave_up = std::sync::Arc::clone(&abandoned);
+        let task = tokio::spawn(transfer(
+            bridge_end, sender, inbound, upload, gave_up, completed,
+        ));
+        // Dropping the reply's stream resets the call, which seal takes as the
+        // application going away, and abandons the transfer.
+        let guard = StopGuard::new(move || task.abort());
+        let abandon: Option<Box<dyn FnOnce() + Send + Sync>> = upload.then(|| {
+            Box::new(move || abandoned.store(true, std::sync::atomic::Ordering::Release))
+                as Box<dyn FnOnce() + Send + Sync>
+        });
+        Ok(FtpReply::Transfer(FtpTransfer {
+            stream: FtpStream::new(application, abandon, std::sync::Arc::clone(&guard)),
+            done: FtpDone::new(done, guard),
+        }))
+    }
+
     async fn info(&self) -> Result<Info, SealError> {
         let reply = self
             .call(|mut client| async move { client.info(Empty {}).await })
@@ -943,4 +1049,85 @@ fn bridge<Out: Send + 'static>(
         let _ = to_application.shutdown().await;
     });
     application
+}
+
+fn client_entry(entry: seal_proto::v1::FtpEntry) -> FtpEntry {
+    use seal_proto::v1::FtpEntryKind as Wire;
+    FtpEntry {
+        kind: match Wire::try_from(entry.kind) {
+            Ok(Wire::File) => FtpEntryKind::File,
+            Ok(Wire::Directory) => FtpEntryKind::Directory,
+            Ok(Wire::Link) => FtpEntryKind::Link,
+            _ => FtpEntryKind::Other,
+        },
+        name: entry.name,
+        size: entry.size,
+        modified: entry.modified,
+    }
+}
+
+/// Runs a transfer's call: a download's file to the application, or the application's
+/// file to seal, until seal says it is done.
+///
+/// An upload's file ends with an `end` message, which an upload the application
+/// abandons never sends: seal takes the stream's end without it for the application
+/// going away.
+async fn transfer(
+    bridge_end: tokio::io::DuplexStream,
+    sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+    mut inbound: tonic::Streaming<FtpOut>,
+    upload: bool,
+    abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    completed: tokio::sync::oneshot::Sender<Result<(), SealError>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut from_application, mut to_application) = tokio::io::split(bridge_end);
+    // A download sends nothing: its request stream ends at once.
+    let mut sender = upload.then_some(sender);
+    let mut buffer = vec![0; crate::SESSION_BUFFER];
+    let outcome = loop {
+        tokio::select! {
+            read = from_application.read(&mut buffer), if sender.is_some() => match read {
+                Ok(read) if read > 0 => {
+                    let Some(open) = &sender else { continue };
+                    if open.send(buffer[..read].to_vec()).await.is_err() {
+                        sender = None;
+                    }
+                }
+                _ => {
+                    if abandoned.load(std::sync::atomic::Ordering::Acquire) {
+                        drop(sender);
+                        drop(inbound);
+                        let _ = completed.send(Err(SealError::new(
+                            ErrorCode::Transport,
+                            "the upload was abandoned",
+                        )));
+                        return;
+                    }
+                    // The file's end, said, then the request stream's.
+                    if let Some(open) = sender.take() {
+                        let _ = open.send(Vec::new()).await;
+                    }
+                }
+            },
+            message = inbound.message() => match message {
+                Ok(Some(FtpOut { f: Some(part) })) => match part {
+                    ftp_out::F::Data(data) => {
+                        if to_application.write_all(&data).await.is_err() {
+                            // The application stopped reading: the download is abandoned.
+                            break Err(transport("the download was abandoned"));
+                        }
+                    }
+                    ftp_out::F::Done(_) => break Ok(()),
+                    ftp_out::F::Trailer(trailer) => break Err(trailer_error(&trailer)),
+                    ftp_out::F::Entries(_) => {}
+                },
+                Ok(Some(_)) => {}
+                Ok(None) => break Err(transport("the session ended without saying it was done")),
+                Err(status) => break Err(status_error(&status)),
+            },
+        }
+    };
+    let _ = to_application.shutdown().await;
+    let _ = completed.send(outcome);
 }

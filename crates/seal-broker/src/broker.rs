@@ -23,6 +23,7 @@ use crate::body::{
 };
 use crate::client::{ClientConfig, ConnectLimits, HttpClient, RequestBody, body_error};
 use crate::error::{BrokerError, ErrorCode};
+use crate::ftps::session::{FtpOperation, FtpSession};
 use crate::identity::ClientIdentity;
 use crate::inject::{Signing, Sources, apply_to_body, build_head, sigv4};
 use crate::matcher::{Endpoint, RequestHead, ResponseSealing, decide};
@@ -62,6 +63,8 @@ pub struct Limits {
     pub pg_max_session: Duration,
     /// The longest an SSH session may last.
     pub ssh_max_session: Duration,
+    /// The longest an FTPS session, one operation such as a transfer, may last.
+    pub ftps_max_session: Duration,
     /// How far ahead an intake envelope's `not_after` may be. Whoever seals the
     /// envelope writes that time, so this is what bounds it.
     pub max_intake_lifetime: Duration,
@@ -79,6 +82,7 @@ impl Default for Limits {
             max_stream_duration: None,
             pg_max_session: Duration::from_secs(8 * 3600),
             ssh_max_session: Duration::from_secs(8 * 3600),
+            ftps_max_session: Duration::from_secs(8 * 3600),
             max_intake_lifetime: Duration::from_secs(15 * 60),
         }
     }
@@ -114,6 +118,7 @@ impl Limits {
             },
             pg_max_session: seconds(self.pg_max_session, rule.pg_max_session_s),
             ssh_max_session: seconds(self.ssh_max_session, rule.ssh_max_session_s),
+            ftps_max_session: seconds(self.ftps_max_session, rule.ftps_max_session_s),
             max_intake_lifetime: self.max_intake_lifetime,
         }
     }
@@ -260,6 +265,26 @@ pub struct SshConnectRequest {
     pub channel: SshChannel,
 }
 
+/// An FTPS operation to do. It holds no credentials.
+pub struct FtpRequest {
+    /// Who is asking, for the audit record.
+    pub caller: String,
+    /// The keyset the values are sealed to.
+    pub keyset: KeysetId,
+    /// The record the values belong to.
+    pub item: ItemId,
+    /// The sealed values, by field name.
+    pub sealed: BTreeMap<FieldName, Presented>,
+    /// Plain parts of a credential, by field name.
+    pub plain: BTreeMap<FieldName, String>,
+    /// The server's host, as the policy names it.
+    pub host: String,
+    /// The server's port.
+    pub port: u16,
+    /// What to do.
+    pub operation: FtpOperation,
+}
+
 /// A URL to presign, for a request the caller could have sent through seal. It holds
 /// no credentials; what comes back is one.
 pub struct PresignRequest {
@@ -390,6 +415,7 @@ impl Broker {
             command: None,
             exit_status: None,
             exit_signal: None,
+            to: None,
         };
         match self.prepare_session(request, &mut record).await {
             Ok(session) => Ok(session),
@@ -557,6 +583,7 @@ impl Broker {
             },
             exit_status: None,
             exit_signal: None,
+            to: None,
         };
         match self.prepare_ssh_session(request, &mut record).await {
             Ok(session) => Ok(session),
@@ -654,6 +681,136 @@ impl Broker {
                 max_session: limits.ssh_max_session,
                 buffer: self.client.per_stream_buffer().max(8192),
             },
+            client: Arc::clone(&self.client),
+            audit: Arc::clone(&self.audit),
+            record: Some(record),
+            started: tokio::time::Instant::now(),
+            opened: None,
+        })
+    }
+
+    /// Opens an FTPS session for one operation: the values open, the policy allows the
+    /// server, and the user, password and paths can be sent, with no network traffic
+    /// yet. The session then runs with [`FtpSession::run`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BrokerError`] with the reason, which never includes a value. A refusal
+    /// is audited.
+    pub async fn open_ftp_session(&self, request: FtpRequest) -> Result<FtpSession, BrokerError> {
+        let mut record = self.first_record(
+            "ftp",
+            &request.caller,
+            &request.keyset,
+            &request.item,
+            &request.sealed,
+        );
+        record.method = request.operation.as_str().to_owned();
+        record.host = Some(format!("{}:{}", request.host, request.port));
+        record.outcome = Outcome::Refused;
+        match self.prepare_ftp_session(request, &mut record).await {
+            Ok(session) => Ok(session),
+            Err(error) => {
+                record.code = Some(error.code().as_str());
+                // The caller hears the refusal either way.
+                let _ = self.audit.record(&record);
+                Err(error)
+            }
+        }
+    }
+
+    async fn prepare_ftp_session(
+        &self,
+        request: FtpRequest,
+        record: &mut AuditRecord,
+    ) -> Result<FtpSession, BrokerError> {
+        self.audit_ready()?;
+        let FtpRequest {
+            keyset,
+            item,
+            sealed,
+            plain,
+            host,
+            port,
+            operation,
+            ..
+        } = request;
+        crate::ftps::session::check_operation(&operation)?;
+        record.path = Some(operation.path().to_owned());
+        record.to = operation.to().map(ToOwned::to_owned);
+        let (secrets, policies, _) = self.open_all(&keyset, &item, &sealed).await?;
+        let names: BTreeSet<FieldName> = plain.keys().cloned().collect();
+        let plan = decide(
+            &policies,
+            &RequestHead {
+                endpoint: Endpoint::Ftps { host: &host, port },
+                method: seal_format::policy::Method::Get,
+                header_names: &[],
+                plain: &names,
+                presign: false,
+            },
+        )?;
+        record.rules = plan.rules.values().copied().collect();
+        let terms = crate::matcher::ftps_terms(&policies, &plan)?;
+        drop(policies);
+        let sources = Sources {
+            secrets: &secrets,
+            plain: &plain,
+        };
+        // Both go on the control connection as commands' arguments, so neither may end
+        // the line or carry control characters: checked before any connection.
+        let raw_user = sources.part(&terms.user)?;
+        let user = zeroize::Zeroizing::new(
+            std::str::from_utf8(&raw_user)
+                .map_err(|_| BrokerError::new(ErrorCode::BadRequest, "the user is not UTF-8"))?
+                .to_owned(),
+        );
+        drop(raw_user);
+        if user.is_empty() || !crate::ftps::session::sendable_user(&user) {
+            return Err(BrokerError::new(
+                ErrorCode::BadRequest,
+                "the user is empty or holds a control character",
+            ));
+        }
+        let field = &terms.password;
+        let secret = sources.part(&seal_format::policy::Part::Field(field.clone()))?;
+        let password = zeroize::Zeroizing::new(
+            std::str::from_utf8(&secret)
+                .map_err(|_| {
+                    BrokerError::for_field(
+                        ErrorCode::BadRequest,
+                        "the FTP password is not UTF-8",
+                        field,
+                    )
+                })?
+                .to_owned(),
+        );
+        drop(secret);
+        if !crate::ftps::session::sendable(&password) {
+            return Err(BrokerError::for_field(
+                ErrorCode::BadRequest,
+                "the FTP password holds a line end",
+                field,
+            ));
+        }
+        drop(secrets);
+        let limits = self.limits.tightened_by(&plan.limits);
+        let mut record = record.clone();
+        record.outcome = Outcome::Cancelled;
+        Ok(FtpSession {
+            host,
+            port,
+            user: Some(user),
+            password: Some(password),
+            implicit_tls: terms.implicit_tls,
+            tls: terms.tls,
+            operation,
+            allow_private: plan.allow_private_destination,
+            connect_timeout: limits.connect_timeout,
+            idle_timeout: limits.idle_timeout,
+            max_session: limits.ftps_max_session,
+            buffer_cap: usize::try_from(limits.buffer_cap).unwrap_or(usize::MAX),
+            buffers: Arc::clone(&self.buffers),
             client: Arc::clone(&self.client),
             audit: Arc::clone(&self.audit),
             record: Some(record),
@@ -955,6 +1112,7 @@ impl Broker {
             command: None,
             exit_status: None,
             exit_signal: None,
+            to: None,
         }
     }
 
@@ -1631,6 +1789,7 @@ mod tests {
             max_stream_duration_s: None,
             pg_max_session_s: None,
             ssh_max_session_s: None,
+            ftps_max_session_s: None,
         });
         assert_eq!(looser.buffer_cap, limits.buffer_cap);
         assert_eq!(looser.idle_timeout, limits.idle_timeout);

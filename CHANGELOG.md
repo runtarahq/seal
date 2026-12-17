@@ -5,6 +5,51 @@ All notable changes to seal are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Security fixes are also announced as
 GitHub Security Advisories.
 
+## [Unreleased]
+
+### Added
+
+- FTPS in the policy format: a destination with `scheme: "ftps"`, its `user`,
+  `implicit_tls` for TLS from the start of the connection, and `tls`, which always
+  verifies the server: against the configured roots, a CA of its own, or `pin`, the
+  SHA-256 of the certificate's public key as curl's `--pinnedpubkey` writes it, for a
+  self-signed certificate. The injection `ftp_password`, the limit
+  `ftps_max_session_s`, and the builder `ftp_password`. See
+  [`docs/policy.md`](docs/policy.md#ftps).
+- FTPS sessions in `seal-broker`: `Broker::open_ftp_session` does one operation on an
+  FTPS server, `FtpSession::run`: a listing (`MLSD` where the server offers it, else
+  `LIST`), a download, an upload, a delete, a rename, or making or removing a
+  directory. seal logs in with the sealed password only once the server's certificate
+  is verified, protects every data connection (`PROT P`), resumes the control
+  connection's TLS session on each, as vsftpd and ProFTPD require, and opens them to
+  the address it already checked, whatever a `PASV` reply names. A path, user or
+  password that holds a line end is refused before seal connects. A transfer is
+  audited when it begins and when it ends, with the server's reply code in `status`;
+  audit records have `to`, a rename's new path. The limit `limits.ftps_max_session`
+  (8 hours by default), and the error codes `FTP_AUTH_FAILED` and `FTP_REFUSED`, whose
+  detail has the server's reply code but never its text.
+- `rpc Ftp` in `seal.v1` and `SealClient::ftp`, which does one FTPS operation: a listing
+  or a change comes back when it is done, a download or an upload as an `FtpTransfer`,
+  a stream and a `done` future, as soon as the server has taken it. An upload ends with
+  an explicit `end` message; a stream that ends without one, or an `FtpStream` dropped
+  without being shut down, abandons the upload, which the server then does not take as
+  complete. It needs the `connect` operation. See [`docs/ftps.md`](docs/ftps.md).
+- FTPS tested against vsftpd 3.0.5, ProFTPD 1.3.8 and Pure-FTPd 1.0.52 in containers,
+  in all three modes, over explicit and implicit TLS and TLS 1.3 and 1.2; CI's
+  container job runs them.
+
+### Changed
+
+- **Values in use may be refused:** every value presented for an SSH or Postgres
+  session, a sealed companion such as the user included, must now name the same server
+  checks as the value that logs in: for SSH the same `host_keys`, in the same order; for
+  Postgres the same `tls`. Before, only the key's or password's rule was read, so a
+  value sealed by anyone could weaken how the server was checked for a companion sealed
+  with stricter checks. A value sealed with 0.4.0 whose companion's rule differs is
+  refused with `POLICY_DENIED` ("rules disagree on SSH host keys", "rules disagree on
+  TLS"); seal the companion again with the same destination as the key or password.
+  FTPS sessions are held to the same rule for `tls` and `implicit_tls`.
+
 ## [0.4.0]
 
 ### Added

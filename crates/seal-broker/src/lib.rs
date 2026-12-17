@@ -9,6 +9,7 @@ pub mod broker;
 pub mod claims;
 pub mod client;
 pub mod error;
+pub mod ftps;
 pub mod identity;
 pub mod inject;
 pub mod intake;
@@ -24,7 +25,7 @@ pub mod target;
 pub mod verify;
 
 pub use broker::{
-    AdmitOutput, AdmitRequest, Broker, BrokerConfig, ConnectRequest, Environment, Limits,
-    Presented, PresignRequest, SendRequest, SendResponse, SshConnectRequest, VerifyRequest,
+    AdmitOutput, AdmitRequest, Broker, BrokerConfig, ConnectRequest, Environment, FtpRequest,
+    Limits, Presented, PresignRequest, SendRequest, SendResponse, SshConnectRequest, VerifyRequest,
 };
 pub use error::{BrokerError, ErrorCode};

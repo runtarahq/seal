@@ -117,6 +117,19 @@ fn policy() -> impl Strategy<Value = Policy> {
                 }
             }
         ),
+        (host(), 1_u16..=65535, "[a-z_]{1,16}", any::<bool>(), any::<[u8; 32]>()).prop_map(
+            |(host, port, user, implicit_tls, key)| {
+                let pin = seal_format::policy::SpkiPin::of_public_key(&key);
+                builder::ftp_password(
+                    &host,
+                    port,
+                    &user,
+                    implicit_tls,
+                    seal_format::policy::FtpsTls::Pin(vec![pin]),
+                )
+                .unwrap()
+            }
+        ),
     ]
 }
 

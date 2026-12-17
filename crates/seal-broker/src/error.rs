@@ -49,6 +49,11 @@ pub enum ErrorCode {
     SshHostKey,
     /// An SSH login failed. The server's message is not passed on.
     SshAuthFailed,
+    /// An FTP login failed. The server's message is not passed on.
+    FtpAuthFailed,
+    /// An FTP server refused an operation, such as a file that is not there. The detail
+    /// has the server's reply code, such as 550, and not its message.
+    FtpRefused,
     /// An intake envelope is past its time, or a policy is not the one it names. A new
     /// offer is needed, and the secret sealed again.
     IntakeStale,
@@ -83,6 +88,8 @@ impl ErrorCode {
             Self::LimitExceeded => "LIMIT_EXCEEDED",
             Self::SshHostKey => "SSH_HOST_KEY",
             Self::SshAuthFailed => "SSH_AUTH_FAILED",
+            Self::FtpAuthFailed => "FTP_AUTH_FAILED",
+            Self::FtpRefused => "FTP_REFUSED",
             Self::IntakeStale => "INTAKE_STALE",
             Self::IntakeInvalid => "INTAKE_INVALID",
             Self::Internal => "INTERNAL",
@@ -117,6 +124,16 @@ impl BrokerError {
         Self {
             code,
             detail: format!("{detail}: {field}"),
+        }
+    }
+
+    /// An error naming an FTP server's reply code, which is a number, never the
+    /// server's text.
+    #[must_use]
+    pub fn with_reply(code: ErrorCode, detail: &'static str, reply: u16) -> Self {
+        Self {
+            code,
+            detail: format!("{detail}: {reply}"),
         }
     }
 

@@ -86,7 +86,7 @@ configuration file that its group or others can write.
 | `name` | The name in audit records |
 | `unix_uid`, `cert_subject` or `cert_san` | Exactly one, matching the listener |
 | `keysets` | The keysets it may use, or `["*"]` for all |
-| `operations` | What it may do with the values of those keysets: any of `send`, `connect` (Postgres and SSH sessions, and SSH commands), `verify`, `presign` and `admit`. Absent means all five. An application that only checks webhooks has `["verify"]`, so that taking it over gives no way to send a request with a value it is handed. `[]` is for a caller that only administers. Whatever it lists, a caller may read the public keys of the keysets it may use |
+| `operations` | What it may do with the values of those keysets: any of `send`, `connect` (Postgres, SSH and FTPS sessions, and SSH commands), `verify`, `presign` and `admit`. Absent means all five. An application that only checks webhooks has `["verify"]`, so that taking it over gives no way to send a request with a value it is handed. `[]` is for a caller that only administers. Whatever it lists, a caller may read the public keys of the keysets it may use |
 | `admin` | Whether it may generate keysets and rotate, and list the public keys of keysets it may not use. Default `false`. It holds for every keyset, whatever `keysets` lists: `keysets` says which a caller may use, and a platform that makes a keyset for each new tenant could not list one that does not exist yet. So an admin caller can add keys to any keyset, within its rate, though it reads no private key and can destroy nothing |
 | `admin_keysets` | The keysets an admin caller may generate, rotate and list the keys of, where that should not be every one: the names, or `*`. Absent means every keyset. Only for a caller with `admin` |
 | `destroy_keysets` | Whether it may [destroy](#destroying-a-keyset) the keysets it may use, which cannot be undone. Separate from `admin`. Default `false` |
@@ -145,13 +145,13 @@ coming from inside. `deny_cidrs` wins over both.
 
 | Setting | Default | |
 |---|---|---|
-| `pools.max_upstream_connections` | `1024` | At the limit, an idle connection is closed to make room |
+| `pools.max_upstream_connections` | `1024` | At the limit, an idle connection is closed to make room. Each active FTPS transfer or listing holds two (control and data), so keep this at least twice the peak concurrent FTPS operations plus headroom for other upstreams |
 | `pools.max_idle_per_host` | `8` | |
 | `pools.idle_timeout` | `90s` | |
 | `limits.max_concurrent_streams` | `512` | Past this, `LIMIT_EXCEEDED` |
 | `limits.per_stream_buffer` | `256KiB` | Also sets HTTP/2 windows |
 | `limits.max_concurrent_buffered` | `64` | Requests holding a capped buffer |
-| `limits.buffer_cap` | `1MiB` | The largest buffered body or sealed response |
+| `limits.buffer_cap` | `1MiB` | The largest buffered body, sealed response or FTPS listing |
 | `limits.max_head` | `256KiB` | The largest request head, including envelopes |
 | `limits.max_caller_connections` | `256` | |
 | `limits.idle_timeout` | `60s` | No bytes in either direction. Also how long a caller may leave a piece of a streamed response untaken, after which the stream ends and its audit record is written. An SSH command is held to the server answering keepalives instead, every 15 seconds, three missed in a row ending it |
@@ -161,6 +161,7 @@ coming from inside. `deny_cidrs` wins over both.
 | `limits.max_stream_duration` | none | An optional total deadline for streams |
 | `limits.pg_max_session` | `8h` | The longest a [Postgres session](postgres.md) may last. A rule's `pg_max_session_s` can shorten it |
 | `limits.ssh_max_session` | `8h` | The longest an SSH session may last, an SFTP session or a command, which is then sent `TERM`. A rule's `ssh_max_session_s` can shorten it |
+| `limits.ftps_max_session` | `8h` | The longest an [FTPS session](ftps.md) may last: one operation, such as a transfer, which is then abandoned. A rule's `ftps_max_session_s` can shorten it |
 | `limits.max_intake_lifetime` | `15m` | How far ahead an [intake envelope](format.md#intake-envelopes)'s `not_after` may be when it is admitted. Whoever seals the envelope writes that time, so this is what bounds it. Keep the hosts' clocks closer than this |
 | `limits.shutdown_grace` | `30s` | Once told to stop, how long requests under way may take to finish. Those still running are then ended, so that each writes its audit record. Give seal's supervisor longer than this before it kills the process |
 | `limits.rate_per_caller` | `1000/s` | |
@@ -573,10 +574,13 @@ says afterwards which policy a secret was given, and a refused one what was aske
 An SSH record has `method` `sftp` or `exec`, and for a command, `command` as the caller
 sent it and how it ended, `exit_status` or `exit_signal`. A command is the one text a
 caller writes into a record: an application passes its own secrets to a command on its
-input, never in it. Never headers, bodies, query strings or values. With `on_failure = "fail_closed"`, a record
+input, never in it. An FTPS record has `op` `ftp`, the operation as its `method`
+(`list`, `get`, `put`, `delete`, `rename`, `mkdir` or `rmdir`), its `path`, a rename's
+new path in `to`, and the server's final reply code in `status`, such as 226 or 550.
+Never headers, bodies, query strings or values. With `on_failure = "fail_closed"`, a record
 that cannot be written fails the request rather than leave it unaudited.
 
-A Postgres or SSH session leaves two records: one with outcome `started` when it has logged in,
+A Postgres or SSH session, or an FTPS transfer, leaves two records: one with outcome `started` when it has logged in,
 before the caller can use it, and one with what it did when it ends. A session may last
 hours, and the first says that it happened even if seal is killed before the second.
 When seal is told to stop it waits `limits.shutdown_grace` for requests under way, then

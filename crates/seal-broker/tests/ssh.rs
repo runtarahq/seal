@@ -828,3 +828,78 @@ async fn output_the_caller_does_not_take_does_not_stop_the_command() {
     drop(stop);
     server.seen(|seen| assert!(seen.signals.is_empty()));
 }
+
+/// A key whose user is a sealed companion, and the companion, each pinning `key_pins`
+/// and `user_pins`.
+fn key_and_sealed_user(
+    harness: &Harness,
+    server: &MockSsh,
+    key_pins: &[&str],
+    user_pins: &[&str],
+) -> SshConnectRequest {
+    let destination = |pins: &[&str]| {
+        json!({
+            "scheme": "ssh", "host": HOST, "port": server.port,
+            "user": { "field": "user" },
+            "host_keys": pins.iter().map(|pin| pinned(pin)).collect::<Vec<_>>(),
+        })
+    };
+    let key = harness.seal(
+        "key",
+        fixture!("user_ed25519").as_bytes(),
+        &rule_policy(&json!({
+            "destination": destination(key_pins),
+            "allow_private_destination": true,
+            "inject": { "ssh_key": {} },
+        })),
+    );
+    let user = harness.seal(
+        "user",
+        USER.as_bytes(),
+        &rule_policy(&json!({
+            "destination": destination(user_pins),
+            "allow_private_destination": true,
+            "inject": { "companion": {} },
+        })),
+    );
+    let mut request = request(server, "key", &key);
+    request.sealed.insert(field("user"), user.into());
+    request
+}
+
+#[tokio::test]
+async fn a_sealed_companion_must_pin_the_same_host_keys() {
+    let server = MockSsh::start(setup()).await;
+    let harness = harness();
+    let (ed25519, rsa) = (fixture!("host_ed25519.pub"), fixture!("host_rsa.pub"));
+
+    // The same keys: the companion's user logs in.
+    let request = key_and_sealed_user(&harness, &server, &[ed25519, rsa], &[ed25519, rsa]);
+    let (mut caller, task) = session(&harness, request).await;
+    echo(&mut caller, b"sftp").await;
+    drop(caller);
+    task.await.unwrap().unwrap();
+    server.seen(|seen| {
+        assert!(!seen.users.is_empty());
+        assert!(seen.users.iter().all(|user| user == USER));
+    });
+
+    // The same keys in another order, a key fewer, or another key: refused before any
+    // connection. A value sealed with 0.4.0 whose companion pins its keys
+    // otherwise is now refused, and is sealed again with the key's pins.
+    let connects = harness.connects();
+    for (key_pins, user_pins) in [
+        (&[ed25519, rsa][..], &[rsa, ed25519][..]),
+        (&[ed25519, rsa][..], &[ed25519][..]),
+        (&[ed25519][..], &[rsa][..]),
+    ] {
+        let request = key_and_sealed_user(&harness, &server, key_pins, user_pins);
+        let error = harness.broker.open_ssh_session(request).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PolicyDenied, "{error}");
+        assert!(
+            error.detail().contains("disagree on SSH host keys"),
+            "{error}"
+        );
+    }
+    assert_eq!(harness.connects(), connects);
+}
