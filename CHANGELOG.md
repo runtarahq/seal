@@ -38,6 +38,18 @@ GitHub Security Advisories.
   in all three modes, over explicit and implicit TLS and TLS 1.3 and 1.2; CI's
   container job runs them.
 
+### Changed
+
+- **Values in use may be refused:** every value presented for an SSH or Postgres
+  session, a sealed companion such as the user included, must now name the same server
+  checks as the value that logs in: for SSH the same `host_keys`, in the same order; for
+  Postgres the same `tls`. Before, only the key's or password's rule was read, so a
+  value sealed by anyone could weaken how the server was checked for a companion sealed
+  with stricter checks. A value sealed with 0.4.0 whose companion's rule differs is
+  refused with `POLICY_DENIED` ("rules disagree on SSH host keys", "rules disagree on
+  TLS"); seal the companion again with the same destination as the key or password.
+  FTPS sessions are held to the same rule for `tls` and `implicit_tls`.
+
 ## [0.4.0]
 
 ### Added

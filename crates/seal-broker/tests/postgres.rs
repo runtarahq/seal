@@ -587,3 +587,83 @@ async fn allowing_plaintext_rules_does_not_weaken_the_others() {
         );
     }
 }
+
+/// A password whose user is a sealed companion, the password's rule verifying the
+/// server with `password_tls` and the companion's with `user_tls` (`None` for the
+/// default, `verify_full`).
+fn password_and_sealed_user(
+    harness: &Harness,
+    server: &MockPostgres,
+    password_tls: Option<Value>,
+    user_tls: Option<Value>,
+) -> ConnectRequest {
+    let destination = |tls: Option<Value>| {
+        let mut destination = destination(server, None);
+        destination["user"] = json!({ "field": "user" });
+        if let Some(tls) = tls {
+            destination["tls"] = tls;
+        }
+        destination
+    };
+    let password = harness.seal(
+        "password",
+        b"pw",
+        &rule_policy(&json!({
+            "destination": destination(password_tls),
+            "allow_private_destination": true,
+            "inject": { "pg_password": {} },
+        })),
+    );
+    let user = harness.seal(
+        "user",
+        b"tenant_42",
+        &rule_policy(&json!({
+            "destination": destination(user_tls),
+            "allow_private_destination": true,
+            "inject": { "companion": {} },
+        })),
+    );
+    let mut request = connect_request(server, &password);
+    request.sealed.insert(field("user"), user.into());
+    request
+}
+
+#[tokio::test]
+async fn a_sealed_companion_must_verify_the_server_the_same_way() {
+    let server = MockPostgres::start_scram(HOST, b"pw").await;
+    let harness = harness();
+    let ca = json!({ "ca": server.ca_pem });
+
+    // The same CA: the companion's user logs in.
+    let request = password_and_sealed_user(&harness, &server, Some(ca.clone()), Some(ca.clone()));
+    let (mut caller, task) = session(
+        &harness,
+        request,
+        &startup(&[("user", "tenant_42"), ("database", "app")]),
+    )
+    .await;
+    assert_eq!(read_message(&mut caller).await.tag, b'R');
+    drop(caller);
+    task.await.unwrap().unwrap();
+    assert_eq!(
+        server.startup_param(0, "user").as_deref(),
+        Some("tenant_42")
+    );
+
+    // A companion that verifies the server otherwise, or not at all: refused before
+    // any connection, whichever of the two is the weaker. A value sealed with 0.4.0
+    // whose companion's TLS differs is now refused, and is sealed again
+    // with the password's.
+    let connects = harness.connects();
+    for (password_tls, user_tls) in [
+        (Some(ca.clone()), None),
+        (None, Some(ca.clone())),
+        (Some(ca.clone()), Some(json!("unverified"))),
+    ] {
+        let request = password_and_sealed_user(&harness, &server, password_tls, user_tls);
+        let error = harness.broker.open_session(request).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PolicyDenied, "{error}");
+        assert!(error.detail().contains("disagree on TLS"), "{error}");
+    }
+    assert_eq!(harness.connects(), connects);
+}
