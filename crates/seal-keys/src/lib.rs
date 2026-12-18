@@ -13,6 +13,7 @@ mod files;
 mod https;
 pub mod keyring;
 mod kms;
+pub mod metrics;
 pub mod ovh_kms;
 pub mod s3;
 pub mod sigv4;

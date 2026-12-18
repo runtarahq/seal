@@ -284,7 +284,7 @@ async fn md5_and_cleartext_only_where_allowed() {
     allowed.allow_cleartext = true;
     let (result, received) = scripted(vec![auth(5, &salt), auth(0, &[])], allowed).await;
     assert_eq!(result.unwrap(), PgAuth::Md5);
-    let mut expected = md5_hash(b"app", PASSWORD, salt).into_bytes();
+    let mut expected = md5_hash(b"app", PASSWORD, salt).as_bytes().to_vec();
     expected.push(0);
     assert_eq!(received[0].body, expected);
 
@@ -400,4 +400,47 @@ fn a_challenge_with_too_few_iterations_is_seen() {
     assert_eq!(scram_iterations(b"r=abc,s=c2FsdA==,i=many"), None);
     assert_eq!(scram_iterations(b"r=abc,s=c2FsdA==,i=99999999999"), None);
     assert_eq!(MIN_SCRAM_ITERATIONS, 4096);
+}
+
+#[tokio::test]
+async fn fuzz_seeds_never_panic_or_leak_password() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/pg_auth_messages");
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(!entries.is_empty());
+    let canary = b"SEALCANARY-pg-fuzz-seed";
+    for path in entries {
+        let server_bytes = std::fs::read(&path).unwrap();
+        for flags in 0_u8..32 {
+            let (mut client, server) = tokio::io::duplex(1 << 16);
+            let (mut from_client, mut to_client) = tokio::io::split(server);
+            to_client.write_all(&server_bytes).await.unwrap();
+            to_client.shutdown().await.unwrap();
+            drop(to_client);
+            let allow_cleartext = flags & 2 != 0;
+            let creds = Credentials {
+                user: "app_user",
+                password: Some(canary),
+                allow_md5: flags & 1 != 0,
+                allow_cleartext,
+                require_channel_binding: flags & 16 != 0,
+                client_cert: flags & 4 != 0,
+                end_point: (flags & 8 != 0).then(|| vec![7; 32]),
+            };
+            let _ = login(&mut client, &creds).await;
+            drop(client);
+            let mut sent = Vec::new();
+            let _ = from_client.read_to_end(&mut sent).await;
+            if !allow_cleartext {
+                assert!(
+                    !sent.windows(canary.len()).any(|w| w == canary),
+                    "leaked password on {} flags={flags}",
+                    path.display()
+                );
+            }
+        }
+    }
 }

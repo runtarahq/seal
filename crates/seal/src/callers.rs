@@ -1,12 +1,9 @@
 //! Who may call, and which keysets each may use.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use seal_format::KeysetId;
-use x509_parser::certificate::X509Certificate;
-use x509_parser::extensions::GeneralName;
-use x509_parser::objects::{oid_registry, oid2abbrev};
-use x509_parser::x509::X509Name;
 
 use crate::config::{CallerConfig, Operation};
 
@@ -165,24 +162,185 @@ pub fn normalise_subject(subject: &str) -> String {
         .join(",")
 }
 
-/// A certificate's subject in the form [`normalise_subject`] gives a configured one,
-/// built from its attributes rather than from text, so that a value cannot pass for
-/// an attribute boundary.
+/// A verified DER-encoded certificate's subject in the form [`normalise_subject`] gives
+/// a configured one, built from its attributes rather than from text, so that a value
+/// cannot pass for an attribute boundary.
 ///
-/// `None` for a subject that has no such form, which no caller can then be: one with
-/// no attributes or a multi-valued one, or with a value that is not text, is empty,
-/// holds a comma, or starts or ends with whitespace.
+/// `None` if the certificate cannot be parsed, or for a subject that has no such form,
+/// which no caller can then be: one with no attributes or a multi-valued one, or with a
+/// value that is not text, is empty, holds a comma, or starts or ends with whitespace.
 #[must_use]
-pub fn certificate_subject(subject: &X509Name<'_>) -> Option<String> {
-    let mut parts = Vec::new();
-    for rdn in subject.iter() {
-        let mut attributes = rdn.iter();
-        let (Some(attribute), None) = (attributes.next(), attributes.next()) else {
+pub fn certificate_subject(cert_der: &[u8]) -> Option<String> {
+    let (subject_der, _) = parse_tbs_subject_and_extensions(cert_der)?;
+    parse_subject_name(subject_der)
+}
+
+/// Every identity a verified DER-encoded client certificate has: its subject, if that
+/// has a form a caller can be configured with, and each URI and DNS name among its
+/// subject alternative names.
+#[must_use]
+pub fn certificate_identities(cert_der: &[u8]) -> Vec<Identity> {
+    let Some((subject_der, extensions_der)) = parse_tbs_subject_and_extensions(cert_der) else {
+        return Vec::new();
+    };
+    let mut identities: Vec<Identity> = parse_subject_name(subject_der)
+        .map(Identity::Subject)
+        .into_iter()
+        .collect();
+    if let Some(extensions_der) = extensions_der
+        && let Some(sans) = parse_san_identities(extensions_der)
+    {
+        for identity in sans {
+            if !identities.contains(&identity) {
+                identities.push(identity);
+            }
+        }
+    }
+    identities
+}
+
+// --- Minimal strict DER X.509 parser (RFC 5280) for already-verified certificates ---
+
+const TAG_BOOLEAN: u8 = 0x01;
+const TAG_INTEGER: u8 = 0x02;
+const TAG_BIT_STRING: u8 = 0x03;
+const TAG_OCTET_STRING: u8 = 0x04;
+const TAG_OID: u8 = 0x06;
+const TAG_UTF8_STRING: u8 = 0x0c;
+const TAG_NUMERIC_STRING: u8 = 0x12;
+const TAG_PRINTABLE_STRING: u8 = 0x13;
+const TAG_IA5_STRING: u8 = 0x16;
+const TAG_UNIVERSAL_STRING: u8 = 0x1c;
+const TAG_BMP_STRING: u8 = 0x1e;
+const TAG_SEQUENCE: u8 = 0x30;
+const TAG_SET: u8 = 0x31;
+
+/// `id-ce-subjectAltName` (`2.5.29.17`).
+const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
+
+/// Reads one canonical DER tag-length-value element, returning `(tag, value, rest)`.
+fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    // Reject high-tag-number form (unused in X.509 structure fields we read).
+    if tag & 0x1f == 0x1f {
+        return None;
+    }
+    let (&first_len, rest) = rest.split_first()?;
+    let (len, rest) = if first_len < 0x80 {
+        (usize::from(first_len), rest)
+    } else {
+        let count = usize::from(first_len & 0x7f);
+        // Reject indefinite length (0) and lengths > 4 bytes.
+        if count == 0 || count > 4 {
             return None;
-        };
-        let name = oid2abbrev(attribute.attr_type(), oid_registry())
-            .map_or_else(|_| attribute.attr_type().to_id_string(), str::to_owned);
-        let value = attribute.as_str().ok()?;
+        }
+        let (len_bytes, rest) = rest.split_at_checked(count)?;
+        // Canonical DER: no leading zero byte and value must be >= 0x80.
+        if len_bytes.first() == Some(&0) {
+            return None;
+        }
+        let mut len: usize = 0;
+        for &b in len_bytes {
+            len = len.checked_shl(8)?.checked_add(usize::from(b))?;
+        }
+        if len < 0x80 {
+            return None;
+        }
+        (len, rest)
+    };
+    let (value, rest) = rest.split_at_checked(len)?;
+    Some((tag, value, rest))
+}
+
+fn expect_tag(input: &[u8], expected: u8) -> Option<(&[u8], &[u8])> {
+    let (tag, value, rest) = read_tlv(input)?;
+    (tag == expected).then_some((value, rest))
+}
+
+/// Extracts `(subject_contents, optional_extensions_sequence_contents)` from a DER X.509
+/// certificate.
+fn parse_tbs_subject_and_extensions(cert_der: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    let (cert_seq, trailing) = expect_tag(cert_der, TAG_SEQUENCE)?;
+    if !trailing.is_empty() {
+        return None;
+    }
+    let (tbs, rest) = expect_tag(cert_seq, TAG_SEQUENCE)?;
+    // signatureAlgorithm SEQUENCE + signatureValue BIT STRING must follow cleanly.
+    let (_, rest) = expect_tag(rest, TAG_SEQUENCE)?;
+    let (_, rest) = expect_tag(rest, TAG_BIT_STRING)?;
+    if !rest.is_empty() {
+        return None;
+    }
+
+    // TBSCertificate:
+    //   version [0] EXPLICIT OPTIONAL
+    //   serialNumber INTEGER
+    //   signature SEQUENCE
+    //   issuer SEQUENCE
+    //   validity SEQUENCE
+    //   subject SEQUENCE
+    //   subjectPublicKeyInfo SEQUENCE
+    //   issuerUniqueID [1] IMPLICIT OPTIONAL
+    //   subjectUniqueID [2] IMPLICIT OPTIONAL
+    //   extensions [3] EXPLICIT OPTIONAL
+    let mut cursor = tbs;
+    if cursor.first() == Some(&0xa0) {
+        let (_, _, next) = read_tlv(cursor)?;
+        cursor = next;
+    }
+    let (_, cursor) = expect_tag(cursor, TAG_INTEGER)?; // serialNumber
+    let (_, cursor) = expect_tag(cursor, TAG_SEQUENCE)?; // signature
+    let (_, cursor) = expect_tag(cursor, TAG_SEQUENCE)?; // issuer
+    let (_, cursor) = expect_tag(cursor, TAG_SEQUENCE)?; // validity
+    let (subject, cursor) = expect_tag(cursor, TAG_SEQUENCE)?; // subject
+    let (_, mut cursor) = expect_tag(cursor, TAG_SEQUENCE)?; // subjectPublicKeyInfo
+
+    // Optional issuerUniqueID [1] (0x81) and subjectUniqueID [2] (0x82).
+    if cursor.first() == Some(&0x81) {
+        let (_, _, next) = read_tlv(cursor)?;
+        cursor = next;
+    }
+    if cursor.first() == Some(&0x82) {
+        let (_, _, next) = read_tlv(cursor)?;
+        cursor = next;
+    }
+
+    let extensions = if cursor.first() == Some(&0xa3) {
+        let (_, explicit, rest) = read_tlv(cursor)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        let (exts, trailing) = expect_tag(explicit, TAG_SEQUENCE)?;
+        if !trailing.is_empty() {
+            return None;
+        }
+        Some(exts)
+    } else if cursor.is_empty() {
+        None
+    } else {
+        return None;
+    };
+
+    Some((subject, extensions))
+}
+
+fn parse_subject_name(mut subject_der: &[u8]) -> Option<String> {
+    let mut parts = Vec::new();
+    while !subject_der.is_empty() {
+        let (rdn, rest) = expect_tag(subject_der, TAG_SET)?;
+        subject_der = rest;
+        // Multi-valued RDNs have no single attribute form.
+        let (atv, rdn_rest) = expect_tag(rdn, TAG_SEQUENCE)?;
+        if !rdn_rest.is_empty() {
+            return None;
+        }
+        let (oid_bytes, atv_rest) = expect_tag(atv, TAG_OID)?;
+        let (val_tag, val_bytes, trailing) = read_tlv(atv_rest)?;
+        if !trailing.is_empty() {
+            return None;
+        }
+        let name = oid_name(oid_bytes)?;
+        let value = decode_der_string(val_tag, val_bytes)?;
         if value.is_empty() || value.contains(',') || value.trim() != value {
             return None;
         }
@@ -191,30 +349,168 @@ pub fn certificate_subject(subject: &X509Name<'_>) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(","))
 }
 
-/// Every identity a verified client certificate has: its subject, if that has a form
-/// a caller can be configured with, and each URI and DNS name among its subject
-/// alternative names.
-#[must_use]
-pub fn certificate_identities(certificate: &X509Certificate<'_>) -> Vec<Identity> {
-    let mut identities: Vec<Identity> = certificate_subject(certificate.subject())
-        .map(Identity::Subject)
-        .into_iter()
-        .collect();
-    if let Ok(Some(names)) = certificate.subject_alternative_name() {
-        for name in &names.value.general_names {
-            let identity = match name {
-                GeneralName::URI(uri) => Identity::San(format!("uri:{uri}")),
-                GeneralName::DNSName(dns) => {
-                    Identity::San(format!("dns:{}", dns.to_ascii_lowercase()))
-                }
-                _ => continue,
-            };
-            if !identities.contains(&identity) {
-                identities.push(identity);
+fn parse_san_identities(mut extensions_der: &[u8]) -> Option<Vec<Identity>> {
+    let mut found: Option<&[u8]> = None;
+    while !extensions_der.is_empty() {
+        let (ext, rest) = expect_tag(extensions_der, TAG_SEQUENCE)?;
+        extensions_der = rest;
+        let (oid, mut ext_rest) = expect_tag(ext, TAG_OID)?;
+        if ext_rest.first() == Some(&TAG_BOOLEAN) {
+            let (_, _, next) = read_tlv(ext_rest)?;
+            ext_rest = next;
+        }
+        let (extn_value, trailing) = expect_tag(ext_rest, TAG_OCTET_STRING)?;
+        if !trailing.is_empty() {
+            return None;
+        }
+        if oid == OID_SUBJECT_ALT_NAME {
+            // A certificate with two SAN extensions is malformed.
+            if found.is_some() {
+                return None;
             }
+            found = Some(extn_value);
         }
     }
-    identities
+    let Some(san_bytes) = found else {
+        return Some(Vec::new());
+    };
+    let (mut general_names, trailing) = expect_tag(san_bytes, TAG_SEQUENCE)?;
+    if !trailing.is_empty() {
+        return None;
+    }
+    let mut identities = Vec::new();
+    while !general_names.is_empty() {
+        let (tag, value, rest) = read_tlv(general_names)?;
+        general_names = rest;
+        match tag {
+            // [2] IMPLICIT IA5String (dNSName)
+            0x82 => {
+                let dns = decode_ia5(value)?;
+                identities.push(Identity::San(format!("dns:{}", dns.to_ascii_lowercase())));
+            }
+            // [6] IMPLICIT IA5String (uniformResourceIdentifier)
+            0x86 => {
+                let uri = decode_ia5(value)?;
+                identities.push(Identity::San(format!("uri:{uri}")));
+            }
+            _ => {}
+        }
+    }
+    Some(identities)
+}
+
+fn decode_ia5(bytes: &[u8]) -> Option<&str> {
+    bytes.is_ascii().then(|| std::str::from_utf8(bytes).ok())?
+}
+
+fn decode_der_string(tag: u8, bytes: &[u8]) -> Option<String> {
+    match tag {
+        TAG_UTF8_STRING => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        TAG_NUMERIC_STRING | TAG_PRINTABLE_STRING | TAG_IA5_STRING => {
+            decode_ia5(bytes).map(str::to_owned)
+        }
+        TAG_BMP_STRING => {
+            let (pairs, rem) = bytes.as_chunks::<2>();
+            if !rem.is_empty() {
+                return None;
+            }
+            let units = pairs.iter().map(|&pair| u16::from_be_bytes(pair));
+            char::decode_utf16(units)
+                .collect::<Result<String, _>>()
+                .ok()
+        }
+        TAG_UNIVERSAL_STRING => {
+            let (quads, rem) = bytes.as_chunks::<4>();
+            if !rem.is_empty() {
+                return None;
+            }
+            quads
+                .iter()
+                .map(|&quad| char::from_u32(u32::from_be_bytes(quad)))
+                .collect()
+        }
+        _ => None,
+    }
+}
+
+/// Maps X.500 / RFC 4514 / PKCS#9 attribute OIDs to the exact uppercase short names
+/// produced by `x509-parser`'s `oid2abbrev`, falling back to dotted decimal form for
+/// any other valid OID.
+fn oid_name(der: &[u8]) -> Option<String> {
+    let known = match der {
+        [0x55, 0x04, 0x00] => Some("OBJECTCLASS"),
+        [0x55, 0x04, 0x01] => Some("ALIASEDENTRYNAME"),
+        [0x55, 0x04, 0x02] => Some("KNOWLEDGEINFORMATION"),
+        [0x55, 0x04, 0x03] => Some("CN"),
+        [0x55, 0x04, 0x04] => Some("SURNAME"),
+        [0x55, 0x04, 0x05] => Some("SERIALNUMBER"),
+        [0x55, 0x04, 0x06] => Some("C"),
+        [0x55, 0x04, 0x07] => Some("L"),
+        [0x55, 0x04, 0x08] => Some("ST"),
+        [0x55, 0x04, 0x09] => Some("STREETADDRESS"),
+        [0x55, 0x04, 0x0a] => Some("O"),
+        [0x55, 0x04, 0x0b] => Some("OU"),
+        [0x55, 0x04, 0x0c] => Some("TITLE"),
+        [0x55, 0x04, 0x0d] => Some("DESCRIPTION"),
+        [0x55, 0x04, 0x0e] => Some("SEARCHGUIDE"),
+        [0x55, 0x04, 0x0f] => Some("BUSINESSCATEGORY"),
+        [0x55, 0x04, 0x10] => Some("POSTALADDRESS"),
+        [0x55, 0x04, 0x11] => Some("POSTALCODE"),
+        [0x55, 0x04, 0x29] => Some("NAME"),
+        [0x55, 0x04, 0x2a] => Some("GIVENNAME"),
+        [0x55, 0x04, 0x2b] => Some("INITIALS"),
+        [0x55, 0x04, 0x2c] => Some("GENERATIONQUALIFIER"),
+        [0x55, 0x04, 0x2d] => Some("UNIQUEIDENTIFIER"),
+        [0x55, 0x04, 0x2e] => Some("DNQUALIFIER"),
+        // 0.9.2342.19200300.100.1.1 (uid)
+        [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01, 0x01] => Some("UID"),
+        // 0.9.2342.19200300.100.1.25 (domainComponent -> DC)
+        [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01, 0x19] => Some("DC"),
+        // 1.2.840.113549.1.9.1 (emailAddress -> Email -> EMAIL)
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01] => Some("EMAIL"),
+        _ => None,
+    };
+    if let Some(abbrev) = known {
+        return Some(abbrev.to_owned());
+    }
+    decode_oid_dotted(der)
+}
+
+fn read_oid_arc(input: &[u8]) -> Option<(u128, &[u8])> {
+    let mut rest = input;
+    let mut arc: u128 = 0;
+    let mut first_byte = true;
+    loop {
+        let (&b, next) = rest.split_first()?;
+        rest = next;
+        // Canonical DER forbids a leading 0x80 padding byte in base-128 arcs.
+        if first_byte && b == 0x80 {
+            return None;
+        }
+        first_byte = false;
+        arc = arc.checked_shl(7)?.checked_add(u128::from(b & 0x7f))?;
+        if b & 0x80 == 0 {
+            return Some((arc, rest));
+        }
+    }
+}
+
+fn decode_oid_dotted(der: &[u8]) -> Option<String> {
+    let (first, mut rest) = read_oid_arc(der)?;
+    let (arc0, arc1) = if first < 40 {
+        (0_u8, first)
+    } else if first < 80 {
+        (1_u8, first - 40)
+    } else {
+        (2_u8, first - 80)
+    };
+    let mut out = format!("{arc0}.{arc1}");
+    while !rest.is_empty() {
+        let (arc, next) = read_oid_arc(rest)?;
+        rest = next;
+        let _ = write!(out, ".{arc}");
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -225,8 +521,7 @@ mod tests {
 
     fn subject_of(attributes: &[(DnType, &str)]) -> Option<String> {
         let issued = TestPki::new("client CA").client_with_subject(attributes);
-        let (_, parsed) = x509_parser::parse_x509_certificate(issued.cert_der.as_ref()).unwrap();
-        certificate_subject(parsed.subject())
+        certificate_subject(issued.cert_der.as_ref())
     }
 
     #[test]
@@ -370,9 +665,7 @@ mod tests {
         let map = CallerMap::new(&[by_uri, by_dns, by_subject]);
         let pki = TestPki::new("client CA");
         let caller = |issued: &seal_testkit::pki::Issued| {
-            let (_, parsed) =
-                x509_parser::parse_x509_certificate(issued.cert_der.as_ref()).unwrap();
-            map.identify(certificate_identities(&parsed))
+            map.identify(certificate_identities(issued.cert_der.as_ref()))
                 .and_then(|identity| map.get(&identity).map(|caller| caller.name.clone()))
         };
 
@@ -422,6 +715,139 @@ mod tests {
         assert!(
             map.get(&Identity::Subject(normalise_subject("CN=app")))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn der_parser_rejects_malformed_encodings_and_decodes_oids() {
+        // Indefinite length (0x80) and overlong length (0x81 0x05) are rejected.
+        assert!(read_tlv(&[0x30, 0x80, 0x00, 0x00]).is_none());
+        assert!(read_tlv(&[0x04, 0x81, 0x05, 1, 2, 3, 4, 5]).is_none());
+        assert!(read_tlv(&[0x04, 0x82, 0x00, 0x80]).is_none());
+        // Valid 2.999.3 OID (80 + 999 = 1079 = 0x08 0x37 -> [0x88, 0x37], followed by 0x03).
+        assert_eq!(
+            decode_oid_dotted(&[0x88, 0x37, 0x03]).as_deref(),
+            Some("2.999.3")
+        );
+        // Leading 0x80 padding byte in OID arc is rejected.
+        assert!(decode_oid_dotted(&[0x55, 0x80, 0x04]).is_none());
+        // Trailing bytes after a valid certificate are rejected.
+        let issued = TestPki::new("client CA").client("ops");
+        let mut with_trailing = issued.cert_der.as_ref().to_vec();
+        with_trailing.push(0x00);
+        assert!(certificate_subject(&with_trailing).is_none());
+        assert!(certificate_identities(&with_trailing).is_empty());
+
+        // Truncation at every byte offset never panics and fails closed.
+        let valid = issued.cert_der.as_ref();
+        for len in 0..valid.len() {
+            assert!(certificate_subject(&valid[..len]).is_none());
+            assert!(certificate_identities(&valid[..len]).is_empty());
+        }
+    }
+
+    fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if value.len() < 0x80 {
+            out.push(value.len() as u8);
+        } else {
+            let len_bytes = (value.len() as u32).to_be_bytes();
+            let start = len_bytes.iter().position(|&b| b != 0).unwrap();
+            let significant = &len_bytes[start..];
+            out.push(0x80 | (significant.len() as u8));
+            out.extend_from_slice(significant);
+        }
+        out.extend_from_slice(value);
+        out
+    }
+
+    #[test]
+    fn der_subject_and_san_match_x509_parser_parity() {
+        // Every standard RDN OID abbreviation matches `x509-parser`'s `oid2abbrev`.
+        assert_eq!(
+            subject_of(&[
+                (DnType::CountryName, "US"),
+                (DnType::StateOrProvinceName, "CA"),
+                (DnType::LocalityName, "SF"),
+                (DnType::OrganizationName, "Example"),
+                (DnType::OrganizationalUnitName, "Eng"),
+                (DnType::CommonName, "app"),
+            ])
+            .as_deref(),
+            Some("C=US,ST=CA,L=SF,O=Example,OU=Eng,CN=app")
+        );
+
+        // Email OID (`1.2.840.113549.1.9.1`) maps to `EMAIL` (matching `x509-parser`'s `"Email"`).
+        assert_eq!(
+            oid_name(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01]).as_deref(),
+            Some("EMAIL")
+        );
+        // `NumericString`, `PrintableString`, `IA5String`, `UTF8String`, `BMPString` decode cleanly.
+        assert_eq!(
+            decode_der_string(TAG_NUMERIC_STRING, b"12345").as_deref(),
+            Some("12345")
+        );
+        assert_eq!(
+            decode_der_string(TAG_BMP_STRING, &[0x00, b'o', 0x00, b'k']).as_deref(),
+            Some("ok")
+        );
+        // T61String (0x14) is rejected, matching `x509-parser::as_str()`.
+        assert!(decode_der_string(0x14, b"abc").is_none());
+
+        // Multi-valued RDN (two AttributeTypeAndValue in one SET) is refused.
+        let atv = tlv(
+            TAG_SEQUENCE,
+            &[
+                tlv(TAG_OID, &[0x55, 0x04, 0x03]),
+                tlv(TAG_UTF8_STRING, b"app"),
+            ]
+            .concat(),
+        );
+        let multi_rdn = tlv(TAG_SET, &[atv.clone(), atv].concat());
+        assert!(parse_subject_name(&multi_rdn).is_none());
+
+        // Duplicate SAN extensions are refused.
+        let san_ext = tlv(
+            TAG_SEQUENCE,
+            &[
+                tlv(TAG_OID, OID_SUBJECT_ALT_NAME),
+                tlv(
+                    TAG_OCTET_STRING,
+                    &tlv(TAG_SEQUENCE, &tlv(0x82, b"a.example.com")),
+                ),
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            parse_san_identities(&san_ext),
+            Some(vec![Identity::San("dns:a.example.com".to_owned())])
+        );
+        assert!(parse_san_identities(&[san_ext.clone(), san_ext].concat()).is_none());
+    }
+
+    #[test]
+    fn parses_real_openssl_generated_der_certificates() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let full = std::fs::read(root.join("fuzz/seeds/cert_identities/full.der")).unwrap();
+        assert_eq!(
+            certificate_subject(&full).as_deref(),
+            Some("C=US,ST=CA,L=SF,O=Example,OU=Eng,CN=app,EMAIL=app@example.com")
+        );
+        assert_eq!(
+            certificate_identities(&full),
+            vec![
+                Identity::Subject(
+                    "C=US,ST=CA,L=SF,O=Example,OU=Eng,CN=app,EMAIL=app@example.com".to_owned()
+                ),
+                Identity::San("dns:app.example.com".to_owned()),
+                Identity::San("uri:spiffe://example.org/app".to_owned()),
+            ]
+        );
+
+        let minimal = std::fs::read(root.join("fuzz/seeds/cert_identities/minimal.der")).unwrap();
+        assert_eq!(
+            certificate_identities(&minimal),
+            vec![Identity::Subject("CN=minimal".to_owned())]
         );
     }
 }

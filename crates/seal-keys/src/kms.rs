@@ -43,13 +43,7 @@ pub(crate) fn key_from_base64(encoded: &str) -> Result<PrivateKey, KeyError> {
 
 /// Counts one request to a KMS: `outcome` is `ok`, `refused`, `unreachable` or `timeout`.
 pub(crate) fn count(kms: &'static str, operation: &'static str, outcome: &'static str) {
-    metrics::counter!(
-        "seal_kms_requests_total",
-        "kms" => kms,
-        "operation" => operation,
-        "outcome" => outcome,
-    )
-    .increment(1);
+    crate::metrics::inc_kms_request(kms, operation, outcome);
 }
 
 /// What a KMS said when it did not do as asked.

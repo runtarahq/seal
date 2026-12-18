@@ -1052,7 +1052,32 @@ async fn health_metrics_and_readiness_are_served() {
     let metrics = fetch("/metrics");
     assert!(metrics.ends_with("200"));
     assert!(metrics.contains("seal_keyring"), "{metrics}");
+    assert!(
+        metrics.contains("seal_keyring_unwrap_seconds{quantile=\"0.99\"}"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("seal_keyring_unwrap_seconds_count "),
+        "{metrics}"
+    );
     assert!(!metrics.contains("acme"), "metrics carry no keyset names");
+
+    // CLI help subcommand exits 0 and bad arguments exit 2 (matching clap).
+    let help = Command::new(env!("CARGO_BIN_EXE_seal"))
+        .args(["help", "reseal"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8(help.stdout)
+            .unwrap()
+            .contains("--rewrite-policies")
+    );
+    let bad = Command::new(env!("CARGO_BIN_EXE_seal"))
+        .args(["serve", "--unknown-flag"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
 }
 
 #[test]

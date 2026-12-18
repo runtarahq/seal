@@ -38,7 +38,9 @@ webpki-roots = "1"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
 zeroize = "1"
 quick-xml = { version = "0.42", default-features = false }
-postgres-protocol = "0.6"
+# RFC 4013 SASLprep (NFKC + Bidi) for Postgres SCRAM-SHA-256(-PLUS); already in the tree under `url`.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 # The SSH client. `aws-lc-rs` for its crypto and no compression. `rsa` only so that it
 # can verify an RSA host key's signature: seal signs with a user's key itself, with
 # `aws-lc-rs`, and never hands russh a private key.

@@ -13,11 +13,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
 use seal_format::envelope::MAX_CT_BYTES;
 use seal_format::intake::{Value, object};
 use seal_format::{FieldName, Offer};
@@ -26,33 +26,166 @@ use zeroize::Zeroizing;
 /// The largest offer read. A policy is at most 16 KiB.
 const MAX_OFFER_BYTES: usize = 64 * 1024;
 
+/// Usage text for `seal-sealer`.
+pub const USAGE: &str = "\
+A secret sealed to a seal keyset. This program cannot open one.
+
+Usage: seal-sealer --offer <FILE> [OPTIONS]
+
+Options:
+      --offer <FILE>        The offer's JSON (`-` reads from standard input)
+      --secret <FILE>       The secret, sealed as it is (`-` or omitted reads stdin)
+      --text <NAME=FILE>    A text field of an object of secrets (may be repeated)
+      --bytes <NAME=FILE>   A binary field of an object of secrets (may be repeated)
+      --trim-newline        Leave out one trailing line ending
+  -h, --help                Print help
+  -V, --version             Print version";
+
+/// Outcome of parsing `seal-sealer` command-line arguments.
+#[derive(Debug)]
+pub enum Parsed {
+    /// Run with these arguments.
+    Run(Args),
+    /// Print help text and exit successfully.
+    Help,
+    /// Print version text and exit successfully.
+    Version,
+}
+
 /// A secret sealed to a seal keyset. This program cannot open one.
-#[derive(Debug, Parser)]
-#[command(name = "seal-sealer", version)]
+#[derive(Debug)]
 pub struct Args {
     /// The offer's JSON: public_key, kid, keyset, item, field and policy. `-` reads it
     /// from standard input.
-    #[arg(long, value_name = "FILE")]
     pub offer: PathBuf,
 
     /// The secret, sealed as it is. `-` or nothing reads it from standard input.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["text", "bytes"])]
     pub secret: Option<PathBuf>,
 
     /// A field of an object of secrets, as text: NAME=FILE. May be repeated. With
     /// these, the secret sealed is one JSON object of every field named.
-    #[arg(long, value_name = "NAME=FILE")]
     pub text: Vec<String>,
 
     /// A field of an object of secrets that is not text, such as a key in DER:
     /// NAME=FILE. May be repeated.
-    #[arg(long, value_name = "NAME=FILE")]
     pub bytes: Vec<String>,
 
     /// Leaves out one line ending at the end of the secret, or of each text field. A
     /// file an editor saved usually has one that is not part of the secret.
-    #[arg(long)]
     pub trim_newline: bool,
+}
+
+impl Args {
+    /// Parses command-line arguments (excluding `argv[0]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error message when flags are missing, unknown, or
+    /// mutually exclusive.
+    pub fn parse_from<I, T>(iter: I) -> Result<Parsed, String>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        let mut args = iter.into_iter().map(Into::into);
+        let mut offer: Option<PathBuf> = None;
+        let mut secret: Option<PathBuf> = None;
+        let mut text = Vec::new();
+        let mut bytes = Vec::new();
+        let mut trim_newline = false;
+
+        while let Some(arg) = args.next() {
+            if arg == OsStr::new("-h") || arg == OsStr::new("--help") {
+                return Ok(Parsed::Help);
+            }
+            if arg == OsStr::new("-V") || arg == OsStr::new("--version") {
+                return Ok(Parsed::Version);
+            }
+            if arg == OsStr::new("--") {
+                if let Some(extra) = args.next() {
+                    return Err(format!("unexpected argument '{}'", extra.to_string_lossy()));
+                }
+                break;
+            }
+            if arg == OsStr::new("--trim-newline") {
+                trim_newline = true;
+                continue;
+            }
+            if let Some(value) = take_os_option(&arg, "--offer", &mut args)? {
+                if offer.is_some() {
+                    return Err("--offer cannot be used more than once".to_owned());
+                }
+                offer = Some(PathBuf::from(value));
+                continue;
+            }
+            if let Some(value) = take_os_option(&arg, "--secret", &mut args)? {
+                if secret.is_some() {
+                    return Err("--secret cannot be used more than once".to_owned());
+                }
+                secret = Some(PathBuf::from(value));
+                continue;
+            }
+            if let Some(value) = take_os_option(&arg, "--text", &mut args)? {
+                let value = value
+                    .into_string()
+                    .map_err(|_| "--text value must be valid UTF-8".to_owned())?;
+                text.push(value);
+                continue;
+            }
+            if let Some(value) = take_os_option(&arg, "--bytes", &mut args)? {
+                let value = value
+                    .into_string()
+                    .map_err(|_| "--bytes value must be valid UTF-8".to_owned())?;
+                bytes.push(value);
+                continue;
+            }
+            return Err(format!("unexpected argument '{}'", arg.to_string_lossy()));
+        }
+
+        if secret.is_some() && (!text.is_empty() || !bytes.is_empty()) {
+            return Err("--secret cannot be used with --text or --bytes".to_owned());
+        }
+        let offer = offer.ok_or_else(|| {
+            "the following required argument was not provided: --offer".to_owned()
+        })?;
+
+        Ok(Parsed::Run(Self {
+            offer,
+            secret,
+            text,
+            bytes,
+            trim_newline,
+        }))
+    }
+}
+
+fn take_os_option(
+    arg: &OsStr,
+    flag: &str,
+    rest: &mut impl Iterator<Item = OsString>,
+) -> Result<Option<OsString>, String> {
+    if arg == OsStr::new(flag) {
+        let value = rest
+            .next()
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        return Ok(Some(value));
+    }
+    let prefix = format!("{flag}=");
+    let raw = arg.as_encoded_bytes();
+    if let Some(tail) = raw.strip_prefix(prefix.as_bytes()) {
+        // `prefix` is valid ASCII so splitting at its length preserves OsStr invariants,
+        // but we stay in safe code by parsing UTF-8 when possible.
+        if let Some(s) = arg.to_str()
+            && let Some(val) = s.strip_prefix(&prefix)
+        {
+            return Ok(Some(OsString::from(val)));
+        }
+        let _ = tail;
+        return Err(format!(
+            "{flag}= value must be valid UTF-8; pass as '{flag} <value>'"
+        ));
+    }
+    Ok(None)
 }
 
 /// Where something is read from.

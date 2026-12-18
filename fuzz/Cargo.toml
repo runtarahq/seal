@@ -125,3 +125,10 @@ path = "fuzz_targets/intake_object.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "cert_identities"
+path = "fuzz_targets/cert_identities.rs"
+test = false
+doc = false
+bench = false

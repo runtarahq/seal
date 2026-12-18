@@ -53,7 +53,8 @@ left out.
 | `broker/admit.rs:234` (`admit`) | One field's secret | Sealed at once under the policy the envelope names, in `seal-format`'s wiped plaintext | Sound |
 
 Postgres sessions read their password and key through `Sources::part`, above, and hold
-them until the login ends. `postgres-protocol`'s SCRAM keeps its own copies.
+them until the login ends. SCRAM-SHA-256(-PLUS) and MD5 derived keys and intermediate
+state are wiped on drop in `pg/scram.rs`.
 
 SSH sessions read theirs the same way, in `Broker::prepare_ssh_session`, before any
 connection:
@@ -82,7 +83,6 @@ Recorded in the [threat model](../threat-model.md#copies-seal-cannot-erase):
 - `rustls`'s client-certificate keys in a TLS configuration;
 - `serde_json`'s reading of a field of a response being sealed, or of the claims a policy
   names in a JWT's payload;
-- `postgres-protocol`'s SCRAM state;
 - russh's copy of an SSH password, and the decoders that read an SSH key.
 
 None can be wiped from outside. Reading any of them needs access to seal's memory,

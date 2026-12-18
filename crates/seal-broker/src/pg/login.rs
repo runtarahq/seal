@@ -6,12 +6,11 @@
 //! other method fails, and a server's error passes on only as its SQLSTATE.
 
 use aws_lc_rs::digest;
-use postgres_protocol::authentication::md5_hash;
-use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 use crate::error::{BrokerError, ErrorCode};
+use crate::pg::scram::{ChannelBinding, ScramSha256, md5_hash};
 use crate::pg::wire::{self, Message};
 
 /// How a session logged in, for the audit record.
@@ -187,8 +186,7 @@ pub async fn login<S: AsyncRead + AsyncWrite + Unpin>(
                         let salt: [u8; 4] = rest
                             .try_into()
                             .map_err(|_| protocol("an MD5 request is malformed"))?;
-                        let hash =
-                            Zeroizing::new(md5_hash(credentials.user.as_bytes(), password, salt));
+                        let hash = md5_hash(credentials.user.as_bytes(), password, salt);
                         send(
                             server,
                             &Zeroizing::new(wire::password_message(hash.as_bytes())),
@@ -310,7 +308,8 @@ async fn scram<S: AsyncRead + AsyncWrite + Unpin>(
             "the rule requires channel binding, which this login would not have",
         ));
     }
-    let mut exchange = ScramSha256::new(password, binding);
+    let mut exchange = ScramSha256::new(password, binding)
+        .map_err(|_| failed(AUTH_SPEC, "could not start SCRAM exchange"))?;
     send(
         server,
         &wire::sasl_initial_response(mechanism, exchange.message()),

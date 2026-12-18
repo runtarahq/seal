@@ -448,7 +448,7 @@ impl Inner {
                 entry.generation = Arc::clone(&generation);
                 // A refresh is not a use: only callers keep a keyset from going idle.
                 entry.last_fetch_ok = now;
-                metrics::counter!("seal_keyring_loads_total").increment(1);
+                crate::metrics::inc_keyring_loads();
                 self.enforce_loaded_limit(&mut state, keyset);
                 Ok(generation)
             }
@@ -458,7 +458,7 @@ impl Inner {
                 Err(KeyError::UnknownKeyset)
             }
             Err(error) => {
-                metrics::counter!("seal_keyring_failures_total").increment(1);
+                crate::metrics::inc_keyring_failures();
                 let max_stale = self.config.max_stale;
                 if state
                     .loaded
@@ -567,7 +567,7 @@ impl Inner {
         )
         .await
         .map_err(|_| KeyError::Unavailable)??;
-        metrics::histogram!("seal_keyring_unwrap_seconds").record(started.elapsed().as_secs_f64());
+        crate::metrics::observe_unwrap(started.elapsed());
         // A wrapped key that does not match its public key is refused.
         if private.public_key().map_err(|_| KeyError::Unavailable)? != public {
             return Err(KeyError::Invalid(
@@ -608,7 +608,7 @@ impl Inner {
             match oldest {
                 Some(name) => {
                     state.loaded.remove(&name);
-                    metrics::counter!("seal_keyring_evictions_total").increment(1);
+                    crate::metrics::inc_keyring_evictions();
                 }
                 None => break,
             }
@@ -635,7 +635,7 @@ impl Inner {
                 .map(|(name, _)| name.clone());
             let Some(name) = oldest else { break };
             state.loaded.remove(&name);
-            metrics::counter!("seal_keyring_evictions_total").increment(1);
+            crate::metrics::inc_keyring_evictions();
         }
     }
 
@@ -693,7 +693,7 @@ impl Inner {
                 !loaded.generation.keys.is_empty()
                     && now.duration_since(loaded.last_fetch_ok) <= config.max_stale
             });
-            metrics::gauge!("seal_keyring_keysets_loaded").set(state.loaded.len() as f64);
+            crate::metrics::set_keyring_keysets_loaded(state.loaded.len());
             state
                 .loaded
                 .iter()
