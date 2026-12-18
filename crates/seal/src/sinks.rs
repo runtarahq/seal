@@ -117,11 +117,11 @@ impl<S: AuditSink> AuditSink for Policy<S> {
         match (self.inner.record(record), self.on_failure) {
             (Ok(()), _) => Ok(()),
             (Err(_), AuditFailure::BestEffort) => {
-                metrics::counter!("seal_audit_failures_total").increment(1);
+                crate::metrics::inc_audit_failures();
                 Ok(())
             }
             (Err(error), AuditFailure::FailClosed) => {
-                metrics::counter!("seal_audit_failures_total").increment(1);
+                crate::metrics::inc_audit_failures();
                 let mut missed = self.missed.lock().unwrap_or_else(PoisonError::into_inner);
                 let room = if record.outcome == Outcome::Refused {
                     MAX_MISSED_REFUSALS
@@ -131,7 +131,7 @@ impl<S: AuditSink> AuditSink for Policy<S> {
                 if missed.len() < room {
                     missed.push_back(record.clone());
                 } else {
-                    metrics::counter!("seal_audit_dropped_total").increment(1);
+                    crate::metrics::inc_audit_dropped();
                 }
                 Err(error)
             }

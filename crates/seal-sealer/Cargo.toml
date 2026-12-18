@@ -9,7 +9,6 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
 # Without `open`: this binary has no code that could open a value. Build it with
 # `--package seal-sealer`, since a build of the whole workspace compiles one
 # `seal-format` for every crate, with the service's features.

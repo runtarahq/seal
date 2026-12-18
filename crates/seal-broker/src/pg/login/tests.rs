@@ -284,7 +284,7 @@ async fn md5_and_cleartext_only_where_allowed() {
     allowed.allow_cleartext = true;
     let (result, received) = scripted(vec![auth(5, &salt), auth(0, &[])], allowed).await;
     assert_eq!(result.unwrap(), PgAuth::Md5);
-    let mut expected = md5_hash(b"app", PASSWORD, salt).into_bytes();
+    let mut expected = md5_hash(b"app", PASSWORD, salt).as_bytes().to_vec();
     expected.push(0);
     assert_eq!(received[0].body, expected);
 

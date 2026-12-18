@@ -149,8 +149,7 @@ pub fn unix(
                 }
             };
             let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
-                metrics::counter!("seal_connections_refused_total", "reason" => "limit")
-                    .increment(1);
+                crate::metrics::inc_connection_refused(crate::metrics::RefuseReason::Limit);
                 continue;
             };
             let identity = match stream.peer_cred() {
@@ -158,8 +157,7 @@ pub fn unix(
                 Err(_) => continue,
             };
             if callers.get(&identity).is_none() {
-                metrics::counter!("seal_connections_refused_total", "reason" => "unknown")
-                    .increment(1);
+                crate::metrics::inc_connection_refused(crate::metrics::RefuseReason::Unknown);
                 tracing::warn!(
                     caller_kind = "uid",
                     "refused a connection from an unknown caller"
@@ -186,7 +184,7 @@ const HANDSHAKES_PER_CONNECTION: usize = 4;
 /// files, which passes as connections close. The pause keeps the loop from spinning
 /// until then.
 pub(crate) async fn accept_failed(error: &io::Error) {
-    metrics::counter!("seal_accept_failures_total").increment(1);
+    crate::metrics::inc_accept_failures();
     tracing::warn!(kind = ?error.kind(), "could not accept a connection");
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
@@ -242,7 +240,7 @@ impl ReloadingTls {
                     .write()
                     .unwrap_or_else(PoisonError::into_inner) = fingerprint;
                 tracing::info!("reloaded the service's certificates");
-                metrics::counter!("seal_certificate_reloads_total").increment(1);
+                crate::metrics::inc_certificate_reloads();
                 true
             }
             Err(_) => {
@@ -345,8 +343,7 @@ fn identities_of(stream: &tokio_rustls::server::TlsStream<tokio::net::TcpStream>
         .1
         .peer_certificates()
         .and_then(|certificates| certificates.first())
-        .and_then(|certificate| x509_parser::parse_x509_certificate(certificate.as_ref()).ok())
-        .map(|(_, parsed)| certificate_identities(&parsed))
+        .map(|certificate| certificate_identities(certificate.as_ref()))
         .unwrap_or_default()
 }
 
@@ -385,8 +382,7 @@ pub async fn tcp(
             // handshakes, not among the callers' connections, so strangers who connect
             // and say nothing cannot keep callers out.
             let Ok(handshake) = Arc::clone(&handshakes).try_acquire_owned() else {
-                metrics::counter!("seal_connections_refused_total", "reason" => "handshakes")
-                    .increment(1);
+                crate::metrics::inc_connection_refused(crate::metrics::RefuseReason::Handshakes);
                 continue;
             };
             if sender.is_closed() {
@@ -400,13 +396,11 @@ pub async fn tcp(
                     tokio::time::timeout(handshake_timeout, TlsAcceptor::from(tls).accept(stream))
                         .await;
                 let Ok(Ok(stream)) = accepted else {
-                    metrics::counter!("seal_connections_refused_total", "reason" => "tls")
-                        .increment(1);
+                    crate::metrics::inc_connection_refused(crate::metrics::RefuseReason::Tls);
                     return;
                 };
                 let Some(identity) = callers.identify(identities_of(&stream)) else {
-                    metrics::counter!("seal_connections_refused_total", "reason" => "unknown")
-                        .increment(1);
+                    crate::metrics::inc_connection_refused(crate::metrics::RefuseReason::Unknown);
                     tracing::warn!(
                         caller_kind = "certificate",
                         "refused a connection from an unknown caller"
@@ -415,8 +409,7 @@ pub async fn tcp(
                 };
                 drop(handshake);
                 let Ok(permit) = connections.try_acquire_owned() else {
-                    metrics::counter!("seal_connections_refused_total", "reason" => "limit")
-                        .increment(1);
+                    crate::metrics::inc_connection_refused(crate::metrics::RefuseReason::Limit);
                     return;
                 };
                 let _ = sender

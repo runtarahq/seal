@@ -4,92 +4,316 @@
 // A CLI's output goes to standard output.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
 use seal::config::Config;
 use seal_format::KeysetId;
 use seal_keys::RewrapOptions;
 
-#[derive(Parser)]
-#[command(
-    name = "seal",
-    version,
-    about = "A credential broker: applications use credentials they cannot read."
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
+const USAGE: &str = "\
+A credential broker: applications use credentials they cannot read.
+
+Usage: seal <COMMAND>
+
+Commands:
+  serve            Runs the service
+  check-config     Checks a configuration and prints how the memory ceiling adds up
+  keygen           Makes a keyset's first key, or a wrapping key file
+  reseal           Reseals values under a keyset's current key
+  destroy-keyset   Deletes every key of a keyset from the configured key source
+  rewrap           Re-wraps keys under the configured current wrapping key
+  version          Prints the version
+
+Options:
+  -h, --help       Print help
+  -V, --version    Print version";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Parsed {
+    Command(Command),
+    Help(&'static str),
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
     /// Runs the service.
-    Serve {
-        #[arg(long)]
-        config: PathBuf,
-    },
+    Serve { config: PathBuf },
     /// Checks a configuration and prints how the memory ceiling adds up.
-    CheckConfig {
-        #[arg(long)]
-        config: PathBuf,
-    },
+    CheckConfig { config: PathBuf },
     /// Makes a keyset's first key in the configured key source, or a wrapping key file.
     Keygen {
-        #[arg(long, required_unless_present = "wrapping_key")]
         config: Option<PathBuf>,
-        #[arg(long, requires = "config")]
         keyset: Option<String>,
-        /// Writes a new wrapping key to this file instead.
-        #[arg(long, conflicts_with_all = ["config", "keyset"])]
         wrapping_key: Option<PathBuf>,
     },
-    /// Reseals values under a keyset's current key. Reads and writes JSON lines of
-    /// `{"item": …, "field": …, "envelope": …}`. With `--rewrite-policies`, an input
-    /// line may add `"policy": …`, the policy that value is to have from now on.
+    /// Reseals values under a keyset's current key.
     Reseal {
-        #[arg(long)]
         config: PathBuf,
-        #[arg(long)]
         keyset: String,
-        #[arg(long = "in")]
         input: PathBuf,
-        #[arg(long = "out")]
         output: PathBuf,
-        /// Gives each value the policy its input line names, if it names one. Read the
-        /// input first: this changes where existing secrets may go.
-        #[arg(long)]
         rewrite_policies: bool,
     },
-    /// Deletes every key of a keyset from the configured key source, when a tenant
-    /// leaves. This cannot be undone: nothing sealed to the keyset opens again.
+    /// Deletes every key of a keyset from the configured key source.
     DestroyKeyset {
-        #[arg(long)]
         config: PathBuf,
-        #[arg(long)]
         keyset: String,
-        /// The keyset's name again, to confirm it.
-        #[arg(long)]
         confirm: String,
     },
-    /// Replaces the wrapping key, or moves to another kind of one: wraps again, with
-    /// `keys.wrap`, every key that one of `keys.unwrap_also` wrapped, in place. seal
-    /// may be running. When no key is left under an older wrapping key, take it out of
-    /// `keys.unwrap_also`.
+    /// Re-wraps keys under the current wrapping key.
     Rewrap {
-        #[arg(long)]
         config: PathBuf,
-        /// Changes nothing, and prints how many keys each wrapping key has.
-        #[arg(long)]
         dry_run: bool,
-        /// Wraps again the keys already under `keys.wrap` too, for a KMS that keeps a
-        /// key's id when it rotates what is behind it.
-        #[arg(long)]
         include_current: bool,
     },
     /// Prints the version.
     Version,
+}
+
+fn take_opt(
+    arg: &OsStr,
+    flag: &str,
+    rest: &mut impl Iterator<Item = OsString>,
+) -> Result<Option<OsString>, String> {
+    if arg == OsStr::new(flag) {
+        let value = rest
+            .next()
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        return Ok(Some(value));
+    }
+    let prefix = format!("{flag}=");
+    if arg.as_encoded_bytes().starts_with(prefix.as_bytes()) {
+        if let Some(s) = arg.to_str()
+            && let Some(val) = s.strip_prefix(&prefix)
+        {
+            return Ok(Some(OsString::from(val)));
+        }
+        return Err(format!(
+            "{flag}= value must be valid UTF-8; pass as '{flag} <value>'"
+        ));
+    }
+    Ok(None)
+}
+
+fn require_utf8(value: OsString, flag: &str) -> Result<String, String> {
+    value
+        .into_string()
+        .map_err(|_| format!("{flag} must be valid UTF-8"))
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("{flag} cannot be used more than once"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn require<T>(slot: Option<T>, flag: &str) -> Result<T, String> {
+    slot.ok_or_else(|| format!("missing required option {flag}"))
+}
+
+fn is_help(arg: &OsStr) -> bool {
+    arg == OsStr::new("-h") || arg == OsStr::new("--help")
+}
+
+fn parse_args<I, T>(iter: I) -> Result<Parsed, String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let mut args = iter.into_iter().map(Into::into);
+    let Some(sub) = args.next() else {
+        return Err("missing command (run 'seal --help' for usage)".to_owned());
+    };
+    if is_help(&sub) || sub == OsStr::new("help") {
+        return Ok(Parsed::Help(USAGE));
+    }
+    if sub == OsStr::new("-V") || sub == OsStr::new("--version") || sub == OsStr::new("version") {
+        if let Some(extra) = args.next() {
+            if is_help(&extra) {
+                return Ok(Parsed::Help("Usage: seal version"));
+            }
+            return Err(format!("unexpected argument '{}'", extra.to_string_lossy()));
+        }
+        return Ok(Parsed::Command(Command::Version));
+    }
+
+    match sub.to_str() {
+        Some("serve") => {
+            let mut config = None;
+            while let Some(arg) = args.next() {
+                if is_help(&arg) {
+                    return Ok(Parsed::Help("Usage: seal serve --config <CONFIG>"));
+                }
+                if let Some(val) = take_opt(&arg, "--config", &mut args)? {
+                    set_once(&mut config, PathBuf::from(val), "--config")?;
+                    continue;
+                }
+                return Err(format!("unexpected argument '{}'", arg.to_string_lossy()));
+            }
+            Ok(Parsed::Command(Command::Serve {
+                config: require(config, "--config")?,
+            }))
+        }
+        Some("check-config") => {
+            let mut config = None;
+            while let Some(arg) = args.next() {
+                if is_help(&arg) {
+                    return Ok(Parsed::Help("Usage: seal check-config --config <CONFIG>"));
+                }
+                if let Some(val) = take_opt(&arg, "--config", &mut args)? {
+                    set_once(&mut config, PathBuf::from(val), "--config")?;
+                    continue;
+                }
+                return Err(format!("unexpected argument '{}'", arg.to_string_lossy()));
+            }
+            Ok(Parsed::Command(Command::CheckConfig {
+                config: require(config, "--config")?,
+            }))
+        }
+        Some("keygen") => {
+            let mut config = None;
+            let mut keyset = None;
+            let mut wrapping_key = None;
+            while let Some(arg) = args.next() {
+                if is_help(&arg) {
+                    return Ok(Parsed::Help(
+                        "Usage: seal keygen (--config <CONFIG> --keyset <KEYSET> | --wrapping-key <PATH>)",
+                    ));
+                }
+                if let Some(val) = take_opt(&arg, "--config", &mut args)? {
+                    set_once(&mut config, PathBuf::from(val), "--config")?;
+                    continue;
+                }
+                if let Some(val) = take_opt(&arg, "--keyset", &mut args)? {
+                    set_once(&mut keyset, require_utf8(val, "--keyset")?, "--keyset")?;
+                    continue;
+                }
+                if let Some(val) = take_opt(&arg, "--wrapping-key", &mut args)? {
+                    set_once(&mut wrapping_key, PathBuf::from(val), "--wrapping-key")?;
+                    continue;
+                }
+                return Err(format!("unexpected argument '{}'", arg.to_string_lossy()));
+            }
+            if wrapping_key.is_some() && (config.is_some() || keyset.is_some()) {
+                return Err("--wrapping-key cannot be used with --config or --keyset".to_owned());
+            }
+            if wrapping_key.is_none() && (config.is_none() || keyset.is_none()) {
+                return Err("keygen needs --config and --keyset, or --wrapping-key".to_owned());
+            }
+            Ok(Parsed::Command(Command::Keygen {
+                config,
+                keyset,
+                wrapping_key,
+            }))
+        }
+        Some("reseal") => {
+            let mut config = None;
+            let mut keyset = None;
+            let mut input = None;
+            let mut output = None;
+            let mut rewrite_policies = false;
+            while let Some(arg) = args.next() {
+                if is_help(&arg) {
+                    return Ok(Parsed::Help(
+                        "Usage: seal reseal --config <CONFIG> --keyset <KEYSET> --in <IN> --out <OUT> [--rewrite-policies]",
+                    ));
+                }
+                if arg == OsStr::new("--rewrite-policies") {
+                    rewrite_policies = true;
+                    continue;
+                }
+                if let Some(val) = take_opt(&arg, "--config", &mut args)? {
+                    set_once(&mut config, PathBuf::from(val), "--config")?;
+                    continue;
+                }
+                if let Some(val) = take_opt(&arg, "--keyset", &mut args)? {
+                    set_once(&mut keyset, require_utf8(val, "--keyset")?, "--keyset")?;
+                    continue;
+                }
+                if let Some(val) = take_opt(&arg, "--in", &mut args)? {
+                    set_once(&mut input, PathBuf::from(val), "--in")?;
+                    continue;
+                }
+                if let Some(val) = take_opt(&arg, "--out", &mut args)? {
+                    set_once(&mut output, PathBuf::from(val), "--out")?;
+                    continue;
+                }
+                return Err(format!("unexpected argument '{}'", arg.to_string_lossy()));
+            }
+            Ok(Parsed::Command(Command::Reseal {
+                config: require(config, "--config")?,
+                keyset: require(keyset, "--keyset")?,
+                input: require(input, "--in")?,
+                output: require(output, "--out")?,
+                rewrite_policies,
+            }))
+        }
+        Some("destroy-keyset") => {
+            let mut config = None;
+            let mut keyset = None;
+            let mut confirm = None;
+            while let Some(arg) = args.next() {
+                if is_help(&arg) {
+                    return Ok(Parsed::Help(
+                        "Usage: seal destroy-keyset --config <CONFIG> --keyset <KEYSET> --confirm <CONFIRM>",
+                    ));
+                }
+                if let Some(val) = take_opt(&arg, "--config", &mut args)? {
+                    set_once(&mut config, PathBuf::from(val), "--config")?;
+                    continue;
+                }
+                if let Some(val) = take_opt(&arg, "--keyset", &mut args)? {
+                    set_once(&mut keyset, require_utf8(val, "--keyset")?, "--keyset")?;
+                    continue;
+                }
+                if let Some(val) = take_opt(&arg, "--confirm", &mut args)? {
+                    set_once(&mut confirm, require_utf8(val, "--confirm")?, "--confirm")?;
+                    continue;
+                }
+                return Err(format!("unexpected argument '{}'", arg.to_string_lossy()));
+            }
+            Ok(Parsed::Command(Command::DestroyKeyset {
+                config: require(config, "--config")?,
+                keyset: require(keyset, "--keyset")?,
+                confirm: require(confirm, "--confirm")?,
+            }))
+        }
+        Some("rewrap") => {
+            let mut config = None;
+            let mut dry_run = false;
+            let mut include_current = false;
+            while let Some(arg) = args.next() {
+                if is_help(&arg) {
+                    return Ok(Parsed::Help(
+                        "Usage: seal rewrap --config <CONFIG> [--dry-run] [--include-current]",
+                    ));
+                }
+                if arg == OsStr::new("--dry-run") {
+                    dry_run = true;
+                    continue;
+                }
+                if arg == OsStr::new("--include-current") {
+                    include_current = true;
+                    continue;
+                }
+                if let Some(val) = take_opt(&arg, "--config", &mut args)? {
+                    set_once(&mut config, PathBuf::from(val), "--config")?;
+                    continue;
+                }
+                return Err(format!("unexpected argument '{}'", arg.to_string_lossy()));
+            }
+            Ok(Parsed::Command(Command::Rewrap {
+                config: require(config, "--config")?,
+                dry_run,
+                include_current,
+            }))
+        }
+        _ => Err(format!("unknown command '{}'", sub.to_string_lossy())),
+    }
 }
 
 /// What is logged unless `RUST_LOG` says otherwise. The AWS SDK is silent: when a
@@ -101,16 +325,19 @@ const DEFAULT_LOG_FILTER: &str = "info,aws_config=off,aws_credential_types=off,a
      aws_smithy_types=off,aws_types=off";
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        // Colour only for a person, never in files or the journal.
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER)),
-        )
-        .init();
-    match run(Cli::parse()) {
+    seal::log::init(DEFAULT_LOG_FILTER);
+    let command = match parse_args(std::env::args_os().skip(1)) {
+        Ok(Parsed::Command(command)) => command,
+        Ok(Parsed::Help(text)) => {
+            println!("{text}");
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("seal: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(command) {
         Ok(code) => code,
         Err(message) => {
             eprintln!("seal: {message}");
@@ -130,11 +357,11 @@ fn keyset(name: &str) -> Result<KeysetId, String> {
     KeysetId::new(name).map_err(|_| "the keyset is not valid".to_owned())
 }
 
-fn run(cli: Cli) -> Result<ExitCode, String> {
+fn run(command: Command) -> Result<ExitCode, String> {
     // Making keys, wrapping them again and resealing all hold keys or opened secrets,
     // as the service does: none of them leaves a core file behind.
     seal::hardening::no_core_dumps()?;
-    match cli.command {
+    match command {
         Command::Version => {
             println!("seal {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
@@ -283,5 +510,73 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_subcommands_and_rejects_invalid_combinations() {
+        assert_eq!(
+            parse_args(["serve", "--config", "/etc/seal.toml"]).unwrap(),
+            Parsed::Command(Command::Serve {
+                config: PathBuf::from("/etc/seal.toml")
+            })
+        );
+        assert_eq!(
+            parse_args(["check-config", "--config=/etc/seal.toml"]).unwrap(),
+            Parsed::Command(Command::CheckConfig {
+                config: PathBuf::from("/etc/seal.toml")
+            })
+        );
+        assert_eq!(
+            parse_args(["keygen", "--wrapping-key", "/tmp/wk"]).unwrap(),
+            Parsed::Command(Command::Keygen {
+                config: None,
+                keyset: None,
+                wrapping_key: Some(PathBuf::from("/tmp/wk")),
+            })
+        );
+        assert!(parse_args(["keygen", "--wrapping-key", "/tmp/wk", "--config", "c"]).is_err());
+        assert!(parse_args(["keygen", "--config", "c"]).is_err());
+        assert_eq!(
+            parse_args([
+                "reseal",
+                "--config",
+                "c",
+                "--keyset",
+                "acme",
+                "--in",
+                "a",
+                "--out",
+                "b",
+                "--rewrite-policies"
+            ])
+            .unwrap(),
+            Parsed::Command(Command::Reseal {
+                config: PathBuf::from("c"),
+                keyset: "acme".to_owned(),
+                input: PathBuf::from("a"),
+                output: PathBuf::from("b"),
+                rewrite_policies: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["rewrap", "--config", "c", "--dry-run", "--include-current"]).unwrap(),
+            Parsed::Command(Command::Rewrap {
+                config: PathBuf::from("c"),
+                dry_run: true,
+                include_current: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["version"]).unwrap(),
+            Parsed::Command(Command::Version)
+        );
+        assert!(matches!(parse_args(["--help"]).unwrap(), Parsed::Help(_)));
+        assert!(parse_args(["unknown"]).is_err());
+        assert!(parse_args(std::iter::empty::<&str>()).is_err());
     }
 }

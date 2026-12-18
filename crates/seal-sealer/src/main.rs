@@ -5,10 +5,28 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use clap::Parser;
+use seal_sealer::{Args, Parsed, USAGE};
 
 fn main() -> ExitCode {
-    let args = seal_sealer::Args::parse();
+    let args = match Args::parse_from(std::env::args_os().skip(1)) {
+        Ok(Parsed::Run(args)) => args,
+        Ok(Parsed::Help) => {
+            let _ = writeln!(std::io::stdout().lock(), "{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Parsed::Version) => {
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "seal-sealer {}",
+                env!("CARGO_PKG_VERSION")
+            );
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            let _ = writeln!(std::io::stderr().lock(), "seal-sealer: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     match seal_sealer::run(&args, &mut std::io::stdin().lock()) {
         Ok(envelope) => {
             let mut out = std::io::stdout().lock();

@@ -306,8 +306,7 @@ Known risks the design accepts. Each needs to stay true and documented as seal i
   its last connection.
 - **A Postgres password** stays in seal's memory from when the session opens until its
   login ends, not just for one request; the caller's preamble comes in between, under
-  the idle timeout. `postgres-protocol`'s SCRAM also keeps copies derived from the
-  password, which seal cannot wipe.
+  the idle timeout. SCRAM-SHA-256(-PLUS) and MD5 intermediate state is wiped on drop.
 - **An SSH key or password** stays in seal's memory from when the session opens until
   its login ends. A key is read into `aws-lc-rs`'s key pair, which signs the login in seal;
   russh is never handed it. Reading an OpenSSH or PEM key goes through `ssh-key`'s and

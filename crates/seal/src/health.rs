@@ -12,23 +12,11 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use seal_format::KeysetId;
 use seal_keys::KeySource;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
-
-/// Installs the metrics recorder for the process. Call once.
-///
-/// # Errors
-///
-/// Returns an error if a recorder is already installed.
-pub fn install_recorder() -> Result<PrometheusHandle, String> {
-    PrometheusBuilder::new()
-        .install_recorder()
-        .map_err(|_| "a metrics recorder is already installed".to_owned())
-}
 
 /// How long an answer from the key source stands for. The listener has no
 /// authentication, so without this every request to `/readyz` would be a request to
@@ -138,7 +126,6 @@ const CONNECTION_TIME: Duration = Duration::from_secs(30);
 /// Returns an error if the address cannot be bound.
 pub async fn serve(
     address: SocketAddr,
-    metrics: PrometheusHandle,
     source: Arc<dyn KeySource>,
     token: Option<Arc<str>>,
 ) -> std::io::Result<SocketAddr> {
@@ -160,21 +147,17 @@ pub async fn serve(
             let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
                 continue;
             };
-            let (metrics, readiness, token) =
-                (metrics.clone(), Arc::clone(&readiness), token.clone());
+            let (readiness, token) = (Arc::clone(&readiness), token.clone());
             tokio::spawn(async move {
                 let service = service_fn(move |request: Request<Incoming>| {
-                    let (metrics, readiness, token) =
-                        (metrics.clone(), Arc::clone(&readiness), token.clone());
+                    let (readiness, token) = (Arc::clone(&readiness), token.clone());
                     async move {
                         if token.is_some_and(|token| !presents(&request, &token)) {
                             let mut refused = Response::new(Full::new(Bytes::new()));
                             *refused.status_mut() = StatusCode::UNAUTHORIZED;
                             return Ok(refused);
                         }
-                        Ok::<_, Infallible>(
-                            respond(request.uri().path(), &metrics, &readiness).await,
-                        )
+                        Ok::<_, Infallible>(respond(request.uri().path(), &readiness).await)
                     }
                 });
                 let connection = hyper::server::conn::http1::Builder::new()
@@ -187,13 +170,9 @@ pub async fn serve(
     Ok(local)
 }
 
-async fn respond(
-    path: &str,
-    metrics: &PrometheusHandle,
-    readiness: &Readiness,
-) -> Response<Full<Bytes>> {
+async fn respond(path: &str, readiness: &Readiness) -> Response<Full<Bytes>> {
     let (status, body) = match path {
-        "/metrics" => (StatusCode::OK, metrics.render()),
+        "/metrics" => (StatusCode::OK, crate::metrics::render_prometheus()),
         "/healthz" => (StatusCode::OK, "ok\n".to_owned()),
         "/readyz" => {
             if readiness.is_ready().await {
@@ -209,6 +188,12 @@ async fn respond(
     };
     let mut response = Response::new(Full::new(Bytes::from(body)));
     *response.status_mut() = status;
+    if path == "/metrics" {
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        );
+    }
     response
 }
 
@@ -279,12 +264,10 @@ mod tests {
 
     #[tokio::test]
     async fn with_a_token_every_endpoint_needs_it() {
-        let handle = PrometheusBuilder::new().build_recorder().handle();
         let source = Arc::new(Counting::default());
         let token: Arc<str> = Arc::from("a-token-of-enough-length");
         let address = serve(
             "127.0.0.1:0".parse().unwrap(),
-            handle,
             Arc::clone(&source) as Arc<dyn KeySource>,
             Some(token),
         )
@@ -318,9 +301,8 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_token_the_endpoints_are_open() {
-        let handle = PrometheusBuilder::new().build_recorder().handle();
         let source = Arc::new(Counting::default()) as Arc<dyn KeySource>;
-        let address = serve("127.0.0.1:0".parse().unwrap(), handle, source, None)
+        let address = serve("127.0.0.1:0".parse().unwrap(), source, None)
             .await
             .unwrap();
         assert!(status(address, "/healthz", None).await.contains("200"));

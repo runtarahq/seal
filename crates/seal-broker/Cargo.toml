@@ -35,7 +35,6 @@ url = "2"
 webpki-roots = "1"
 zeroize = "1"
 quick-xml = { version = "0.42", default-features = false }
-postgres-protocol = "0.6"
 # The SSH client. `aws-lc-rs` for its crypto and no compression. `rsa` only so that it
 # can verify an RSA host key's signature: seal signs with a user's key itself, with
 # `aws-lc-rs`, and never hands russh a private key.
