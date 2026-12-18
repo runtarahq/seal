@@ -5,7 +5,7 @@ All notable changes to seal are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Security fixes are also announced as
 GitHub Security Advisories.
 
-## [Unreleased]
+## [0.5.0]
 
 ### Added
 
@@ -49,6 +49,18 @@ GitHub Security Advisories.
   refused with `POLICY_DENIED` ("rules disagree on SSH host keys", "rules disagree on
   TLS"); seal the companion again with the same destination as the key or password.
   FTPS sessions are held to the same rule for `tls` and `implicit_tls`.
+- Trimmed the shipped dependency tree by 65 crates (`311` → `246`, `354` → `295` with
+  `aws-kms`, `98` → `85` for `seal-sealer`) by replacing `clap`, `metrics`,
+  `metrics-exporter-prometheus`, `postgres-protocol`, `tracing-subscriber` and
+  `x509-parser` with small `#![forbid(unsafe_code)]` in-tree implementations. Postgres
+  SCRAM-SHA-256(-PLUS) (with full RFC 4013 SASLprep) and MD5 intermediate secret state
+  are now wiped on drop, and SCRAM iteration counts are capped at 100,000.
+- Updated `serde`, `serde_json` and `p521` past security advisories.
+
+### Fixed
+
+- OVHcloud KMS: pass the SHA-256 of the key's associated data as the encryption context,
+  matching what the OVHcloud KMS API accepts (also released in 0.3.2).
 
 ## [0.4.0]
 
