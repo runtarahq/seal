@@ -71,6 +71,7 @@ SET password_encryption = 'md5';
 CREATE USER md5_user PASSWORD 'md5-secret';
 RESET password_encryption;
 CREATE USER clear_user PASSWORD 'clear-secret';
+CREATE USER unicode_user PASSWORD 'pa sséword';
 CREATE USER repl_user REPLICATION PASSWORD 'repl-secret';
 ";
 
@@ -517,6 +518,31 @@ async fn scenario(version: u32, mode: Mode) {
     drop(client);
     assert_eq!(
         session_record(&instance, mark, "cleartext").await["outcome"],
+        "ok"
+    );
+
+    // RFC 4013 SASLprep: decomposed Unicode (`e` + combining acute), non-breaking space
+    // and soft hyphen authenticate against a PostgreSQL role whose password was stored
+    // in precomposed UTF-8 (`pa sséword`).
+    let unicode = setup
+        .seal(
+            "password",
+            "pa\u{00A0}sse\u{0301}\u{00AD}word".as_bytes(),
+            &db.policy("unicode_user", json!({ "pg_password": {} })),
+        )
+        .await;
+    let mark = records(&instance);
+    let (client, _) = session(
+        &instance,
+        db.request("password", &unicode),
+        "unicode_user",
+        "app",
+    )
+    .await
+    .unwrap();
+    drop(client);
+    assert_eq!(
+        session_record(&instance, mark, "scram-sha-256-plus").await["outcome"],
         "ok"
     );
 

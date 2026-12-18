@@ -107,15 +107,76 @@ fn parse_level(text: &str) -> Option<LevelFilter> {
     }
 }
 
-/// Installs the standard-error logging subscriber using `RUST_LOG` when set and
-/// non-empty, or `default_filter` otherwise.
+/// Installs the standard-error logging subscriber (and `log` crate bridge for
+/// dependencies such as `russh`) using `RUST_LOG` when set and non-empty, or
+/// `default_filter` otherwise.
 pub fn init(default_filter: &str) {
     let spec = std::env::var("RUST_LOG")
         .ok()
         .filter(|value| !value.trim().is_empty());
     let filter = Filter::parse(spec.as_deref().unwrap_or(default_filter));
     let ansi = std::io::stderr().is_terminal();
+    let max_log_level = to_log_level_filter(filter.max_level());
+    if let Ok(()) = log::set_boxed_logger(Box::new(LogBridge {
+        filter: filter.clone(),
+        ansi,
+    })) {
+        log::set_max_level(max_log_level);
+    }
     let _ = tracing::subscriber::set_global_default(StderrSubscriber { filter, ansi });
+}
+
+struct LogBridge {
+    filter: Filter,
+    ansi: bool,
+}
+
+impl log::Log for LogBridge {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        self.filter
+            .allows(metadata.target(), from_log_level(metadata.level()))
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let level = from_log_level(record.level());
+        if !self.filter.allows(record.target(), level) {
+            return;
+        }
+        let mut line = String::with_capacity(160);
+        write_timestamp(&mut line, SystemTime::now());
+        line.push(' ');
+        write_level(&mut line, level, self.ansi);
+        line.push(' ');
+        line.push_str(record.target());
+        line.push_str(": ");
+        let _ = write!(line, "{}", record.args());
+        line.push('\n');
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(line.as_bytes());
+    }
+
+    fn flush(&self) {}
+}
+
+fn from_log_level(level: log::Level) -> Level {
+    match level {
+        log::Level::Error => Level::ERROR,
+        log::Level::Warn => Level::WARN,
+        log::Level::Info => Level::INFO,
+        log::Level::Debug => Level::DEBUG,
+        log::Level::Trace => Level::TRACE,
+    }
+}
+
+fn to_log_level_filter(level: LevelFilter) -> log::LevelFilter {
+    match level {
+        LevelFilter::OFF => log::LevelFilter::Off,
+        LevelFilter::ERROR => log::LevelFilter::Error,
+        LevelFilter::WARN => log::LevelFilter::Warn,
+        LevelFilter::INFO => log::LevelFilter::Info,
+        LevelFilter::DEBUG => log::LevelFilter::Debug,
+        LevelFilter::TRACE => log::LevelFilter::Trace,
+    }
 }
 
 struct StderrSubscriber {
@@ -276,5 +337,27 @@ mod tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
         assert_eq!(civil_from_days(20_454), (2026, 1, 1));
+    }
+
+    #[test]
+    fn log_bridge_respects_same_target_filter_as_tracing() {
+        let bridge = LogBridge {
+            filter: Filter::parse("info,russh=debug,aws_config=off"),
+            ansi: false,
+        };
+        let meta = |target, level| log::Metadata::builder().target(target).level(level).build();
+        assert!(log::Log::enabled(
+            &bridge,
+            &meta("russh::client", log::Level::Debug)
+        ));
+        assert!(!log::Log::enabled(
+            &bridge,
+            &meta("russh::client", log::Level::Trace)
+        ));
+        assert!(!log::Log::enabled(
+            &bridge,
+            &meta("aws_config::imds", log::Level::Error)
+        ));
+        assert!(log::Log::enabled(&bridge, &meta("other", log::Level::Info)));
     }
 }

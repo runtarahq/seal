@@ -114,8 +114,12 @@ mod tests {
     #[test]
     fn renders_valid_prometheus_text() {
         let text = render_prometheus();
+        assert!(text.contains("# TYPE seal_keyring_loads_total counter"));
         assert!(text.contains("seal_keyring_loads_total "));
-        assert!(text.contains("seal_keyring_unwrap_seconds_bucket{le=\"+Inf\"}"));
+        assert!(text.contains("# TYPE seal_keyring_unwrap_seconds summary"));
+        assert!(text.contains("seal_keyring_unwrap_seconds{quantile=\"0.99\"}"));
+        assert!(text.contains("seal_keyring_unwrap_seconds_sum "));
+        assert!(text.contains("seal_keyring_unwrap_seconds_count "));
         assert!(text.contains("seal_audit_failures_total "));
     }
 }

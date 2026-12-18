@@ -352,3 +352,30 @@ fn a_secret_too_large_for_an_envelope_is_refused() {
         "{said}"
     );
 }
+
+#[test]
+fn cli_help_version_and_parse_error_exit_code_match_conventions() {
+    let status = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_seal-sealer"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let help = status(&["--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8(help.stdout).unwrap().contains("--offer"));
+
+    let version = status(&["--version"]);
+    assert!(version.status.success());
+    assert!(
+        String::from_utf8(version.stdout)
+            .unwrap()
+            .starts_with("seal-sealer ")
+    );
+
+    // Argument parse errors exit with status 2 (matching clap).
+    let bad = status(&["--unknown-flag"]);
+    assert_eq!(bad.status.code(), Some(2));
+    let missing = status(&[]);
+    assert_eq!(missing.status.code(), Some(2));
+}

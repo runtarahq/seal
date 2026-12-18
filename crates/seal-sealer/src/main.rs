@@ -24,7 +24,7 @@ fn main() -> ExitCode {
         }
         Err(message) => {
             let _ = writeln!(std::io::stderr().lock(), "seal-sealer: {message}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(2);
         }
     };
     match seal_sealer::run(&args, &mut std::io::stdin().lock()) {

@@ -207,8 +207,8 @@ const TAG_BIT_STRING: u8 = 0x03;
 const TAG_OCTET_STRING: u8 = 0x04;
 const TAG_OID: u8 = 0x06;
 const TAG_UTF8_STRING: u8 = 0x0c;
+const TAG_NUMERIC_STRING: u8 = 0x12;
 const TAG_PRINTABLE_STRING: u8 = 0x13;
-const TAG_T61_STRING: u8 = 0x14;
 const TAG_IA5_STRING: u8 = 0x16;
 const TAG_UNIVERSAL_STRING: u8 = 0x1c;
 const TAG_BMP_STRING: u8 = 0x1e;
@@ -405,8 +405,10 @@ fn decode_ia5(bytes: &[u8]) -> Option<&str> {
 
 fn decode_der_string(tag: u8, bytes: &[u8]) -> Option<String> {
     match tag {
-        TAG_UTF8_STRING | TAG_T61_STRING => std::str::from_utf8(bytes).ok().map(str::to_owned),
-        TAG_PRINTABLE_STRING | TAG_IA5_STRING => decode_ia5(bytes).map(str::to_owned),
+        TAG_UTF8_STRING => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        TAG_NUMERIC_STRING | TAG_PRINTABLE_STRING | TAG_IA5_STRING => {
+            decode_ia5(bytes).map(str::to_owned)
+        }
         TAG_BMP_STRING => {
             let (pairs, rem) = bytes.as_chunks::<2>();
             if !rem.is_empty() {
@@ -431,32 +433,41 @@ fn decode_der_string(tag: u8, bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// Maps standard X.500 / RFC 4514 / PKCS#9 attribute OIDs to their conventional short
-/// names, falling back to dotted decimal form for any other valid OID.
+/// Maps X.500 / RFC 4514 / PKCS#9 attribute OIDs to the exact uppercase short names
+/// produced by `x509-parser`'s `oid2abbrev`, falling back to dotted decimal form for
+/// any other valid OID.
 fn oid_name(der: &[u8]) -> Option<String> {
     let known = match der {
+        [0x55, 0x04, 0x00] => Some("OBJECTCLASS"),
+        [0x55, 0x04, 0x01] => Some("ALIASEDENTRYNAME"),
+        [0x55, 0x04, 0x02] => Some("KNOWLEDGEINFORMATION"),
         [0x55, 0x04, 0x03] => Some("CN"),
-        [0x55, 0x04, 0x04] => Some("SN"),
+        [0x55, 0x04, 0x04] => Some("SURNAME"),
         [0x55, 0x04, 0x05] => Some("SERIALNUMBER"),
         [0x55, 0x04, 0x06] => Some("C"),
         [0x55, 0x04, 0x07] => Some("L"),
         [0x55, 0x04, 0x08] => Some("ST"),
-        [0x55, 0x04, 0x09] => Some("STREET"),
+        [0x55, 0x04, 0x09] => Some("STREETADDRESS"),
         [0x55, 0x04, 0x0a] => Some("O"),
         [0x55, 0x04, 0x0b] => Some("OU"),
         [0x55, 0x04, 0x0c] => Some("TITLE"),
+        [0x55, 0x04, 0x0d] => Some("DESCRIPTION"),
+        [0x55, 0x04, 0x0e] => Some("SEARCHGUIDE"),
+        [0x55, 0x04, 0x0f] => Some("BUSINESSCATEGORY"),
+        [0x55, 0x04, 0x10] => Some("POSTALADDRESS"),
         [0x55, 0x04, 0x11] => Some("POSTALCODE"),
-        [0x55, 0x04, 0x2a] => Some("GN"),
+        [0x55, 0x04, 0x29] => Some("NAME"),
+        [0x55, 0x04, 0x2a] => Some("GIVENNAME"),
         [0x55, 0x04, 0x2b] => Some("INITIALS"),
         [0x55, 0x04, 0x2c] => Some("GENERATIONQUALIFIER"),
+        [0x55, 0x04, 0x2d] => Some("UNIQUEIDENTIFIER"),
         [0x55, 0x04, 0x2e] => Some("DNQUALIFIER"),
-        [0x55, 0x04, 0x41] => Some("PSEUDONYM"),
-        // 0.9.2342.19200300.100.1.1 (UID)
+        // 0.9.2342.19200300.100.1.1 (uid)
         [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01, 0x01] => Some("UID"),
-        // 0.9.2342.19200300.100.1.25 (DC)
+        // 0.9.2342.19200300.100.1.25 (domainComponent -> DC)
         [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01, 0x19] => Some("DC"),
-        // 1.2.840.113549.1.9.1 (emailAddress)
-        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01] => Some("EMAILADDRESS"),
+        // 1.2.840.113549.1.9.1 (emailAddress -> Email -> EMAIL)
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01] => Some("EMAIL"),
         _ => None,
     };
     if let Some(abbrev) = known {
@@ -726,5 +737,117 @@ mod tests {
         with_trailing.push(0x00);
         assert!(certificate_subject(&with_trailing).is_none());
         assert!(certificate_identities(&with_trailing).is_empty());
+
+        // Truncation at every byte offset never panics and fails closed.
+        let valid = issued.cert_der.as_ref();
+        for len in 0..valid.len() {
+            assert!(certificate_subject(&valid[..len]).is_none());
+            assert!(certificate_identities(&valid[..len]).is_empty());
+        }
+    }
+
+    fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if value.len() < 0x80 {
+            out.push(value.len() as u8);
+        } else {
+            let len_bytes = (value.len() as u32).to_be_bytes();
+            let start = len_bytes.iter().position(|&b| b != 0).unwrap();
+            let significant = &len_bytes[start..];
+            out.push(0x80 | (significant.len() as u8));
+            out.extend_from_slice(significant);
+        }
+        out.extend_from_slice(value);
+        out
+    }
+
+    #[test]
+    fn der_subject_and_san_match_x509_parser_parity() {
+        // Every standard RDN OID abbreviation matches `x509-parser`'s `oid2abbrev`.
+        assert_eq!(
+            subject_of(&[
+                (DnType::CountryName, "US"),
+                (DnType::StateOrProvinceName, "CA"),
+                (DnType::LocalityName, "SF"),
+                (DnType::OrganizationName, "Example"),
+                (DnType::OrganizationalUnitName, "Eng"),
+                (DnType::CommonName, "app"),
+            ])
+            .as_deref(),
+            Some("C=US,ST=CA,L=SF,O=Example,OU=Eng,CN=app")
+        );
+
+        // Email OID (`1.2.840.113549.1.9.1`) maps to `EMAIL` (matching `x509-parser`'s `"Email"`).
+        assert_eq!(
+            oid_name(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01]).as_deref(),
+            Some("EMAIL")
+        );
+        // `NumericString`, `PrintableString`, `IA5String`, `UTF8String`, `BMPString` decode cleanly.
+        assert_eq!(
+            decode_der_string(TAG_NUMERIC_STRING, b"12345").as_deref(),
+            Some("12345")
+        );
+        assert_eq!(
+            decode_der_string(TAG_BMP_STRING, &[0x00, b'o', 0x00, b'k']).as_deref(),
+            Some("ok")
+        );
+        // T61String (0x14) is rejected, matching `x509-parser::as_str()`.
+        assert!(decode_der_string(0x14, b"abc").is_none());
+
+        // Multi-valued RDN (two AttributeTypeAndValue in one SET) is refused.
+        let atv = tlv(
+            TAG_SEQUENCE,
+            &[
+                tlv(TAG_OID, &[0x55, 0x04, 0x03]),
+                tlv(TAG_UTF8_STRING, b"app"),
+            ]
+            .concat(),
+        );
+        let multi_rdn = tlv(TAG_SET, &[atv.clone(), atv].concat());
+        assert!(parse_subject_name(&multi_rdn).is_none());
+
+        // Duplicate SAN extensions are refused.
+        let san_ext = tlv(
+            TAG_SEQUENCE,
+            &[
+                tlv(TAG_OID, OID_SUBJECT_ALT_NAME),
+                tlv(
+                    TAG_OCTET_STRING,
+                    &tlv(TAG_SEQUENCE, &tlv(0x82, b"a.example.com")),
+                ),
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            parse_san_identities(&san_ext),
+            Some(vec![Identity::San("dns:a.example.com".to_owned())])
+        );
+        assert!(parse_san_identities(&[san_ext.clone(), san_ext].concat()).is_none());
+    }
+
+    #[test]
+    fn parses_real_openssl_generated_der_certificates() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let full = std::fs::read(root.join("fuzz/seeds/cert_identities/full.der")).unwrap();
+        assert_eq!(
+            certificate_subject(&full).as_deref(),
+            Some("C=US,ST=CA,L=SF,O=Example,OU=Eng,CN=app,EMAIL=app@example.com")
+        );
+        assert_eq!(
+            certificate_identities(&full),
+            vec![
+                Identity::Subject(
+                    "C=US,ST=CA,L=SF,O=Example,OU=Eng,CN=app,EMAIL=app@example.com".to_owned()
+                ),
+                Identity::San("dns:app.example.com".to_owned()),
+                Identity::San("uri:spiffe://example.org/app".to_owned()),
+            ]
+        );
+
+        let minimal = std::fs::read(root.join("fuzz/seeds/cert_identities/minimal.der")).unwrap();
+        assert_eq!(
+            certificate_identities(&minimal),
+            vec![Identity::Subject("CN=minimal".to_owned())]
+        );
     }
 }

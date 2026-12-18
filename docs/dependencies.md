@@ -42,6 +42,7 @@ image is built with it. With it the binary's tree has about 50 more crates.
 | `serde`, `serde_json` | Envelopes, policies, configuration and JSON bodies; `raw_value` in the broker keeps what seal does not change in a body as it was written. Not `arbitrary_precision`, which Cargo would turn on for every crate an application that embeds seal builds | all |
 | `base64` | Envelope fields, keys, basic auth, Shared Key | `seal-format`, `seal-keys`, `seal-broker` |
 | `url` | Parsing URLs, which seal refuses if parsing would rewrite them | `seal-format`, `seal-keys`, `seal-broker` |
+| `icu_normalizer`, `icu_properties` | RFC 4013 SASLprep (NFKC + Bidi) for Postgres SCRAM logins (already in the tree under `url`) | `seal-broker` |
 | `percent-encoding`, `form_urlencoded` | Query, form and SigV4 encoding | `seal-keys`, `seal-broker` |
 | `quick-xml` | Sealing XML response fields (STS), and reading a bucket's listings | `seal-keys`, `seal-broker` |
 | `toml` | Configuration | `seal` |
@@ -62,7 +63,7 @@ image is built with it. With it the binary's tree has about 50 more crates.
 | Crate | For |
 |---|---|
 | `nix` | Peer credentials on Unix sockets, and hardening: `PR_SET_DUMPABLE`, `RLIMIT_CORE`, `mlockall`, refusing root |
-| `tracing` | Logs, which never include a secret (checked by the canary scan). `seal-keys` uses `tracing` too, to say why a KMS refused. Formatted directly to stderr in `seal::log` without `tracing-subscriber` |
+| `tracing`, `log` | Logs, which never include a secret (checked by the canary scan). `seal-keys` uses `tracing` too, to say why a KMS refused. Both `tracing` and `log` (already under `russh`) are formatted directly to stderr in `seal::log` without `tracing-subscriber` |
 
 ## Optional
 

@@ -1,7 +1,8 @@
-//! SCRAM-SHA-256(-PLUS) (RFC 5802 / RFC 7677) and Postgres MD5 password hashing.
+//! SCRAM-SHA-256(-PLUS) (RFC 5802 / RFC 7677), RFC 4013 SASLprep, and Postgres MD5
+//! password hashing.
 //!
-//! Every secret buffer (the password, PBKDF2 salted password, client/server keys, proofs,
-//! signatures and MD5 digest state) is wiped on drop.
+//! Every secret buffer (the password, SASLprep output, PBKDF2 salted password,
+//! client/server keys, proofs, signatures and MD5 digest state) is wiped on drop.
 
 use std::num::NonZeroU32;
 
@@ -9,10 +10,14 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::{constant_time, digest, hmac, pbkdf2};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use icu_normalizer::ComposingNormalizer;
+use icu_properties::CodePointMapData;
+use icu_properties::props::BidiClass;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Upper bound on SCRAM iterations accepted from a server, preventing CPU exhaustion.
-const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
+/// Upper bound on SCRAM iterations accepted from a server, preventing CPU exhaustion
+/// (matches `postgres-protocol` / pgjdbc mitigation for CVE-2026-42198).
+const MAX_SCRAM_ITERATIONS: u32 = 100_000;
 
 /// Error returned when a SCRAM exchange fails validation or authentication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,19 +84,24 @@ impl ScramSha256 {
             .fill(&mut raw_nonce)
             .map_err(|_| ScramError)?;
         let nonce = STANDARD.encode(raw_nonce);
-        let client_first_bare = format!("n=,r={nonce}");
+        Ok(Self::with_nonce(password, binding, "", nonce))
+    }
+
+    fn with_nonce(password: &[u8], binding: ChannelBinding, user: &str, nonce: String) -> Self {
+        let prepared = normalize_password(password);
+        let client_first_bare = format!("n={user},r={nonce}");
         let mut message = Vec::with_capacity(binding.gs2_header().len() + client_first_bare.len());
         message.extend_from_slice(binding.gs2_header().as_bytes());
         message.extend_from_slice(client_first_bare.as_bytes());
-        Ok(Self {
+        Self {
             state: State::Initial {
-                password: Zeroizing::new(password.to_vec()),
+                password: prepared,
                 binding,
                 nonce,
                 client_first_bare,
                 message,
             },
-        })
+        }
     }
 
     /// The current outgoing SASL message bytes.
@@ -225,6 +235,156 @@ impl ScramSha256 {
         constant_time::verify_slices_are_equal(&decoded, &*expected_server_signature)
             .map_err(|_| ScramError)
     }
+}
+
+/// Applies RFC 4013 SASLprep when the password is valid UTF-8 and accepted by SASLprep,
+/// falling back to the raw password bytes otherwise — matching PostgreSQL's `pg_saslprep`
+/// and `postgres-protocol`.
+fn normalize_password(password: &[u8]) -> Zeroizing<Vec<u8>> {
+    if let Ok(text) = std::str::from_utf8(password)
+        && let Ok(prepared) = saslprep(text)
+    {
+        return Zeroizing::new(prepared.as_bytes().to_vec());
+    }
+    Zeroizing::new(password.to_vec())
+}
+
+/// RFC 4013 SASLprep profile of RFC 3454 Stringprep, wiping intermediate buffers on drop.
+fn saslprep(input: &str) -> Result<Zeroizing<String>, ScramError> {
+    // Fast path: printable ASCII + space is already SASLprep-normalized.
+    if input.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Ok(Zeroizing::new(input.to_owned()));
+    }
+
+    // 2.1 Mapping: C.1.2 non-ASCII spaces -> ASCII space; B.1 mapped to nothing.
+    let mut mapped = Zeroizing::new(String::with_capacity(input.len()));
+    for ch in input.chars() {
+        if is_non_ascii_space(ch) {
+            mapped.push(' ');
+        } else if !is_mapped_to_nothing(ch) {
+            mapped.push(ch);
+        }
+    }
+
+    // 2.2 Normalization: Unicode NFKC.
+    let normalizer = ComposingNormalizer::new_nfkc();
+    let mut normalized = Zeroizing::new(String::with_capacity(mapped.len()));
+    let _ = normalizer.normalize_to(&mapped, &mut *normalized);
+    drop(mapped);
+
+    // 2.3 Prohibited output (C.1.2, C.2.1, C.2.2, C.3, C.4, C.6, C.7, C.8, C.9).
+    if normalized.chars().any(is_prohibited) {
+        return Err(ScramError);
+    }
+
+    // 2.4 Bidirectional characters (RFC 3454 Section 6).
+    let bidi = CodePointMapData::<BidiClass>::new();
+    let mut has_r_or_al = false;
+    let mut has_l = false;
+    let mut first_is_r_or_al = false;
+    let mut last_is_r_or_al = false;
+    for (idx, ch) in normalized.chars().enumerate() {
+        let class = bidi.get(ch);
+        let is_r_or_al = matches!(class, BidiClass::RightToLeft | BidiClass::ArabicLetter);
+        if is_r_or_al {
+            has_r_or_al = true;
+            if idx == 0 {
+                first_is_r_or_al = true;
+            }
+        } else if class == BidiClass::LeftToRight {
+            has_l = true;
+        }
+        last_is_r_or_al = is_r_or_al;
+    }
+    if has_r_or_al && (has_l || !first_is_r_or_al || !last_is_r_or_al) {
+        return Err(ScramError);
+    }
+
+    Ok(normalized)
+}
+
+/// RFC 3454 Table B.1: Commonly mapped to nothing.
+fn is_mapped_to_nothing(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{1806}'
+            | '\u{180B}'..='\u{180D}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// RFC 3454 Table C.1.2: Non-ASCII space characters.
+fn is_non_ascii_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200B}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+/// RFC 4013 Section 2.3 prohibited character tables (C.1.2, C.2.1, C.2.2, C.3, C.4, C.6–C.9).
+fn is_prohibited(c: char) -> bool {
+    is_non_ascii_space(c)
+        || matches!(
+            c,
+            // C.2.1 ASCII control characters
+            '\u{0000}'..='\u{001F}'
+                | '\u{007F}'
+                // C.2.2 Non-ASCII control characters
+                | '\u{0080}'..='\u{009F}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{180E}'
+                | '\u{200C}'
+                | '\u{200D}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{2060}'..='\u{2063}'
+                | '\u{206A}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFC}'
+                | '\u{1D173}'..='\u{1D17A}'
+                // C.3 Private use
+                | '\u{E000}'..='\u{F8FF}'
+                | '\u{F0000}'..='\u{FFFFD}'
+                | '\u{100000}'..='\u{10FFFD}'
+                // C.4 Non-character code points
+                | '\u{FDD0}'..='\u{FDEF}'
+                | '\u{FFFE}'..='\u{FFFF}'
+                | '\u{1FFFE}'..='\u{1FFFF}'
+                | '\u{2FFFE}'..='\u{2FFFF}'
+                | '\u{3FFFE}'..='\u{3FFFF}'
+                | '\u{4FFFE}'..='\u{4FFFF}'
+                | '\u{5FFFE}'..='\u{5FFFF}'
+                | '\u{6FFFE}'..='\u{6FFFF}'
+                | '\u{7FFFE}'..='\u{7FFFF}'
+                | '\u{8FFFE}'..='\u{8FFFF}'
+                | '\u{9FFFE}'..='\u{9FFFF}'
+                | '\u{AFFFE}'..='\u{AFFFF}'
+                | '\u{BFFFE}'..='\u{BFFFF}'
+                | '\u{CFFFE}'..='\u{CFFFF}'
+                | '\u{DFFFE}'..='\u{DFFFF}'
+                | '\u{EFFFE}'..='\u{EFFFF}'
+                | '\u{FFFFE}'..='\u{FFFFF}'
+                | '\u{10FFFE}'..='\u{10FFFF}'
+                // C.6 Inappropriate for plain text
+                | '\u{FFFD}'
+                // C.7 Inappropriate for canonical representation
+                | '\u{2FF0}'..='\u{2FFB}'
+                // C.8 Change display properties or deprecated
+                | '\u{0340}'
+                | '\u{0341}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                // C.9 Tagging characters
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
 }
 
 fn parse_server_first<'a>(
@@ -444,15 +604,109 @@ mod tests {
 
     #[test]
     fn postgres_md5_hash_matches_known_vector() {
-        // md5("secret" || "postgres") = "4a7d1ed414474e4033ac29ccb8653d9b"? Let's verify:
-        // md5("postgres" + "postgres") = "3175bce1d3201d16594cebf9d7eb3f9d"
-        // md5("3175bce1d3201d16594cebf9d7eb3f9d" || [1, 2, 3, 4])
         let hash = md5_hash(b"postgres", b"postgres", [0x01, 0x02, 0x03, 0x04]);
         let inner = md5_hex(b"postgrespostgres");
         assert_eq!(inner, "3175bce1d3201d16594cebf9d7eb3f9d");
         let mut outer_in = inner.into_bytes();
         outer_in.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
         assert_eq!(*hash, format!("md5{}", md5_hex(&outer_in)));
+    }
+
+    #[test]
+    fn saslprep_matches_rfc_4013_vectors() {
+        // RFC 4013 Section 3 examples.
+        assert_eq!(&*saslprep("I\u{00AD}X").unwrap(), "IX");
+        assert_eq!(&*saslprep("user").unwrap(), "user");
+        assert_eq!(&*saslprep("USER").unwrap(), "USER");
+        assert_eq!(&*saslprep("\u{00AA}").unwrap(), "a");
+        assert_eq!(&*saslprep("\u{2168}").unwrap(), "IX");
+        assert!(saslprep("\u{0007}").is_err());
+        assert!(saslprep("\u{0627}\u{0031}").is_err());
+
+        // Non-ASCII space mapping and decomposed -> NFC/NFKC equivalence.
+        assert_eq!(&*saslprep("a\u{00A0}b").unwrap(), "a b");
+        assert_eq!(
+            &*saslprep("pa sse\u{0301}word").unwrap(),
+            "pa ss\u{00E9}word"
+        );
+
+        // Prohibited or non-UTF-8 inputs fall back to raw bytes, matching PostgreSQL.
+        assert_eq!(&*normalize_password(b"bad\x07pw"), b"bad\x07pw");
+        assert_eq!(&*normalize_password(&[0xff, 0xfe]), &[0xff, 0xfe]);
+    }
+
+    #[test]
+    fn scram_matches_rfc_7677_section_3_vector() {
+        let mut scram = ScramSha256::with_nonce(
+            b"pencil",
+            ChannelBinding::unsupported(),
+            "user",
+            "rOprNGfwEbeRWgbNEkqO".to_owned(),
+        );
+        assert_eq!(
+            std::str::from_utf8(scram.message()).unwrap(),
+            "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+        );
+        scram
+            .update(
+                b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+            )
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(scram.message()).unwrap(),
+            "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+        );
+        scram
+            .finish(b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+            .unwrap();
+    }
+
+    #[test]
+    fn scram_matches_recorded_psql_exchange() {
+        let mut scram = ScramSha256::with_nonce(
+            b"foobar",
+            ChannelBinding::unsupported(),
+            "",
+            "9IZ2O01zb9IgiIZ1WJ/zgpJB".to_owned(),
+        );
+        assert_eq!(
+            std::str::from_utf8(scram.message()).unwrap(),
+            "n,,n=,r=9IZ2O01zb9IgiIZ1WJ/zgpJB"
+        );
+        scram
+            .update(b"r=9IZ2O01zb9IgiIZ1WJ/zgpJBjx/oIRLs02gGSHcw1KEty3eY,s=fs3IXBy7U7+IvVjZ,i=4096")
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(scram.message()).unwrap(),
+            "c=biws,r=9IZ2O01zb9IgiIZ1WJ/zgpJBjx/oIRLs02gGSHcw1KEty3eY,p=AmNKosjJzS31NTlQYNs5BTeQjdHdk7lOflDo5re2an8="
+        );
+        scram
+            .finish(b"v=U+ppxD5XUKtradnv8e2MkeupiA8FU87Sg8CXzXHDAzw=")
+            .unwrap();
+    }
+
+    #[test]
+    fn scram_normalizes_unicode_password_with_saslprep() {
+        // Decomposed UTF-8 (`e` + combining acute) and non-breaking space produce the
+        // exact same client proof as precomposed `"pa sséword"`.
+        let nonce = "9IZ2O01zb9IgiIZ1WJ/zgpJB";
+        let challenge =
+            b"r=9IZ2O01zb9IgiIZ1WJ/zgpJBjx/oIRLs02gGSHcw1KEty3eY,s=fs3IXBy7U7+IvVjZ,i=4096";
+        let mut precomposed = ScramSha256::with_nonce(
+            "pa ss\u{00E9}word".as_bytes(),
+            ChannelBinding::unsupported(),
+            "",
+            nonce.to_owned(),
+        );
+        let mut decomposed = ScramSha256::with_nonce(
+            "pa\u{00A0}sse\u{0301}\u{00AD}word".as_bytes(),
+            ChannelBinding::unsupported(),
+            "",
+            nonce.to_owned(),
+        );
+        precomposed.update(challenge).unwrap();
+        decomposed.update(challenge).unwrap();
+        assert_eq!(precomposed.message(), decomposed.message());
     }
 
     #[test]
@@ -464,11 +718,11 @@ mod tests {
         let bad_ext = format!("m=foo,r={nonce}srv,s=c2FsdA==,i=4096");
         assert!(s.update(bad_ext.as_bytes()).is_err());
 
-        // Iterations above cap must be rejected.
+        // Iterations above cap (CVE-2026-42198) must be rejected.
         let mut s2 = ScramSha256::new(b"pw", ChannelBinding::unsupported()).unwrap();
         let client_first2 = std::str::from_utf8(s2.message()).unwrap().to_owned();
         let nonce2 = client_first2.split_once(",r=").unwrap().1;
-        let too_high = format!("r={nonce2}srv,s=c2FsdA==,i=2000000");
+        let too_high = format!("r={nonce2}srv,s=c2FsdA==,i=100001");
         assert!(s2.update(too_high.as_bytes()).is_err());
     }
 }

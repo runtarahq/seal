@@ -101,6 +101,12 @@ impl Args {
             if arg == OsStr::new("-V") || arg == OsStr::new("--version") {
                 return Ok(Parsed::Version);
             }
+            if arg == OsStr::new("--") {
+                if let Some(extra) = args.next() {
+                    return Err(format!("unexpected argument '{}'", extra.to_string_lossy()));
+                }
+                break;
+            }
             if arg == OsStr::new("--trim-newline") {
                 trim_newline = true;
                 continue;

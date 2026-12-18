@@ -119,6 +119,29 @@ fn is_help(arg: &OsStr) -> bool {
     arg == OsStr::new("-h") || arg == OsStr::new("--help")
 }
 
+const USAGE_SERVE: &str = "Usage: seal serve --config <CONFIG>";
+const USAGE_CHECK_CONFIG: &str = "Usage: seal check-config --config <CONFIG>";
+const USAGE_KEYGEN: &str =
+    "Usage: seal keygen (--config <CONFIG> --keyset <KEYSET> | --wrapping-key <PATH>)";
+const USAGE_RESEAL: &str = "Usage: seal reseal --config <CONFIG> --keyset <KEYSET> --in <IN> --out <OUT> [--rewrite-policies]";
+const USAGE_DESTROY_KEYSET: &str =
+    "Usage: seal destroy-keyset --config <CONFIG> --keyset <KEYSET> --confirm <CONFIRM>";
+const USAGE_REWRAP: &str = "Usage: seal rewrap --config <CONFIG> [--dry-run] [--include-current]";
+const USAGE_VERSION: &str = "Usage: seal version";
+
+fn subcommand_help(name: &OsStr) -> Option<&'static str> {
+    match name.to_str()? {
+        "serve" => Some(USAGE_SERVE),
+        "check-config" => Some(USAGE_CHECK_CONFIG),
+        "keygen" => Some(USAGE_KEYGEN),
+        "reseal" => Some(USAGE_RESEAL),
+        "destroy-keyset" => Some(USAGE_DESTROY_KEYSET),
+        "rewrap" => Some(USAGE_REWRAP),
+        "version" => Some(USAGE_VERSION),
+        _ => None,
+    }
+}
+
 fn parse_args<I, T>(iter: I) -> Result<Parsed, String>
 where
     I: IntoIterator<Item = T>,
@@ -128,13 +151,24 @@ where
     let Some(sub) = args.next() else {
         return Err("missing command (run 'seal --help' for usage)".to_owned());
     };
-    if is_help(&sub) || sub == OsStr::new("help") {
+    if is_help(&sub) {
         return Ok(Parsed::Help(USAGE));
+    }
+    if sub == OsStr::new("help") {
+        let Some(topic) = args.next() else {
+            return Ok(Parsed::Help(USAGE));
+        };
+        if let Some(extra) = args.next() {
+            return Err(format!("unexpected argument '{}'", extra.to_string_lossy()));
+        }
+        return subcommand_help(&topic)
+            .map(Parsed::Help)
+            .ok_or_else(|| format!("unknown command '{}'", topic.to_string_lossy()));
     }
     if sub == OsStr::new("-V") || sub == OsStr::new("--version") || sub == OsStr::new("version") {
         if let Some(extra) = args.next() {
             if is_help(&extra) {
-                return Ok(Parsed::Help("Usage: seal version"));
+                return Ok(Parsed::Help(USAGE_VERSION));
             }
             return Err(format!("unexpected argument '{}'", extra.to_string_lossy()));
         }
@@ -146,7 +180,13 @@ where
             let mut config = None;
             while let Some(arg) = args.next() {
                 if is_help(&arg) {
-                    return Ok(Parsed::Help("Usage: seal serve --config <CONFIG>"));
+                    return Ok(Parsed::Help(USAGE_SERVE));
+                }
+                if arg == OsStr::new("--") {
+                    if let Some(extra) = args.next() {
+                        return Err(format!("unexpected argument '{}'", extra.to_string_lossy()));
+                    }
+                    break;
                 }
                 if let Some(val) = take_opt(&arg, "--config", &mut args)? {
                     set_once(&mut config, PathBuf::from(val), "--config")?;
@@ -162,7 +202,13 @@ where
             let mut config = None;
             while let Some(arg) = args.next() {
                 if is_help(&arg) {
-                    return Ok(Parsed::Help("Usage: seal check-config --config <CONFIG>"));
+                    return Ok(Parsed::Help(USAGE_CHECK_CONFIG));
+                }
+                if arg == OsStr::new("--") {
+                    if let Some(extra) = args.next() {
+                        return Err(format!("unexpected argument '{}'", extra.to_string_lossy()));
+                    }
+                    break;
                 }
                 if let Some(val) = take_opt(&arg, "--config", &mut args)? {
                     set_once(&mut config, PathBuf::from(val), "--config")?;
@@ -180,9 +226,13 @@ where
             let mut wrapping_key = None;
             while let Some(arg) = args.next() {
                 if is_help(&arg) {
-                    return Ok(Parsed::Help(
-                        "Usage: seal keygen (--config <CONFIG> --keyset <KEYSET> | --wrapping-key <PATH>)",
-                    ));
+                    return Ok(Parsed::Help(USAGE_KEYGEN));
+                }
+                if arg == OsStr::new("--") {
+                    if let Some(extra) = args.next() {
+                        return Err(format!("unexpected argument '{}'", extra.to_string_lossy()));
+                    }
+                    break;
                 }
                 if let Some(val) = take_opt(&arg, "--config", &mut args)? {
                     set_once(&mut config, PathBuf::from(val), "--config")?;
@@ -218,9 +268,13 @@ where
             let mut rewrite_policies = false;
             while let Some(arg) = args.next() {
                 if is_help(&arg) {
-                    return Ok(Parsed::Help(
-                        "Usage: seal reseal --config <CONFIG> --keyset <KEYSET> --in <IN> --out <OUT> [--rewrite-policies]",
-                    ));
+                    return Ok(Parsed::Help(USAGE_RESEAL));
+                }
+                if arg == OsStr::new("--") {
+                    if let Some(extra) = args.next() {
+                        return Err(format!("unexpected argument '{}'", extra.to_string_lossy()));
+                    }
+                    break;
                 }
                 if arg == OsStr::new("--rewrite-policies") {
                     rewrite_policies = true;
@@ -258,9 +312,13 @@ where
             let mut confirm = None;
             while let Some(arg) = args.next() {
                 if is_help(&arg) {
-                    return Ok(Parsed::Help(
-                        "Usage: seal destroy-keyset --config <CONFIG> --keyset <KEYSET> --confirm <CONFIRM>",
-                    ));
+                    return Ok(Parsed::Help(USAGE_DESTROY_KEYSET));
+                }
+                if arg == OsStr::new("--") {
+                    if let Some(extra) = args.next() {
+                        return Err(format!("unexpected argument '{}'", extra.to_string_lossy()));
+                    }
+                    break;
                 }
                 if let Some(val) = take_opt(&arg, "--config", &mut args)? {
                     set_once(&mut config, PathBuf::from(val), "--config")?;
@@ -288,9 +346,13 @@ where
             let mut include_current = false;
             while let Some(arg) = args.next() {
                 if is_help(&arg) {
-                    return Ok(Parsed::Help(
-                        "Usage: seal rewrap --config <CONFIG> [--dry-run] [--include-current]",
-                    ));
+                    return Ok(Parsed::Help(USAGE_REWRAP));
+                }
+                if arg == OsStr::new("--") {
+                    if let Some(extra) = args.next() {
+                        return Err(format!("unexpected argument '{}'", extra.to_string_lossy()));
+                    }
+                    break;
                 }
                 if arg == OsStr::new("--dry-run") {
                     dry_run = true;
@@ -334,7 +396,7 @@ fn main() -> ExitCode {
         }
         Err(message) => {
             eprintln!("seal: {message}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(2);
         }
     };
     match run(command) {
@@ -576,6 +638,18 @@ mod tests {
             Parsed::Command(Command::Version)
         );
         assert!(matches!(parse_args(["--help"]).unwrap(), Parsed::Help(_)));
+        assert_eq!(
+            parse_args(["help", "reseal"]).unwrap(),
+            Parsed::Help(USAGE_RESEAL)
+        );
+        assert!(parse_args(["help", "unknown"]).is_err());
+        assert_eq!(
+            parse_args(["serve", "--config", "/etc/seal.toml", "--"]).unwrap(),
+            Parsed::Command(Command::Serve {
+                config: PathBuf::from("/etc/seal.toml")
+            })
+        );
+        assert!(parse_args(["serve", "--config", "/etc/seal.toml", "--", "extra"]).is_err());
         assert!(parse_args(["unknown"]).is_err());
         assert!(parse_args(std::iter::empty::<&str>()).is_err());
     }
