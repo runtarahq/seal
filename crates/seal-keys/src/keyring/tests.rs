@@ -137,6 +137,7 @@ fn config() -> KeyringConfig {
         max_keys_per_keyset: 3,
         max_live_keys: 8,
         max_tracked_keysets: 4,
+        fetch_concurrency: 2,
         unwrap_concurrency: 2,
         fetch_timeout: Duration::from_secs(2),
         maintenance_tick: Duration::from_secs(1),
@@ -717,6 +718,14 @@ fn the_configuration_rules_are_checked() {
         .validate()
         .is_err()
     );
+    assert!(
+        KeyringConfig {
+            fetch_concurrency: 0,
+            ..config()
+        }
+        .validate()
+        .is_err()
+    );
 }
 
 /// Two wrapping keys, as while one replaces the other.
@@ -851,4 +860,101 @@ fn only_a_name_seal_made_has_a_time_in_it() {
     ] {
         assert_eq!(created_in(&kid(name)), None, "{name}");
     }
+}
+
+/// A slow key source that records peak concurrent fetches.
+struct SlowSource {
+    delay: Duration,
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+    started: AtomicUsize,
+}
+
+impl SlowSource {
+    fn new(delay: Duration) -> Self {
+        Self {
+            delay,
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            started: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl KeySource for SlowSource {
+    async fn wrapped_keys(&self, _keyset: &KeysetId) -> Result<Vec<WrappedKey>, KeyError> {
+        struct Active<'a>(&'a AtomicUsize);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        let _active = Active(&self.in_flight);
+        tokio::time::sleep(self.delay).await;
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_fetches_are_bounded_by_fetch_concurrency() {
+    let source = Arc::new(SlowSource::new(Duration::from_millis(50)));
+    let wrap: Arc<dyn KeyWrap> = Arc::new(FileKeyWrap::from_bytes(&[7; 32]).unwrap());
+    let keyring = Keyring::new(
+        Arc::clone(&source) as Arc<dyn KeySource>,
+        wrap,
+        KeyringConfig {
+            fetch_concurrency: 2,
+            fetch_timeout: Duration::from_secs(2),
+            ..config()
+        },
+    )
+    .unwrap();
+
+    let names: Vec<KeysetId> = (0..8).map(|i| keyset(&format!("ks-{i}"))).collect();
+    let results =
+        futures_util::future::join_all(names.iter().map(|ks| keyring.current_public_key(ks))).await;
+    for result in results {
+        assert!(matches!(result, Err(KeyError::UnknownKeyset)));
+    }
+    assert_eq!(source.peak.load(Ordering::SeqCst), 2);
+    assert_eq!(source.started.load(Ordering::SeqCst), 8);
+    assert!(keyring.inner.lock().loading.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_fetches_time_out_and_clean_up_loading_slots() {
+    let source = Arc::new(SlowSource::new(Duration::from_secs(10)));
+    let wrap: Arc<dyn KeyWrap> = Arc::new(FileKeyWrap::from_bytes(&[7; 32]).unwrap());
+    let keyring = Keyring::new(
+        Arc::clone(&source) as Arc<dyn KeySource>,
+        wrap,
+        KeyringConfig {
+            fetch_concurrency: 2,
+            fetch_timeout: Duration::from_millis(100),
+            ..config()
+        },
+    )
+    .unwrap();
+
+    let names: Vec<KeysetId> = (0..6).map(|i| keyset(&format!("slow-{i}"))).collect();
+    let results =
+        futures_util::future::join_all(names.iter().map(|ks| keyring.current_public_key(ks))).await;
+    for result in results {
+        assert!(matches!(result, Err(KeyError::Unavailable)));
+    }
+    assert!(source.peak.load(Ordering::SeqCst) <= 2);
+    assert_eq!(source.in_flight.load(Ordering::SeqCst), 0);
+    assert!(keyring.inner.lock().loading.is_empty());
+
+    // Cancelling a pending load mid-fetch also removes its loading slot.
+    let ks = keyset("cancelled");
+    let cancelled =
+        tokio::time::timeout(Duration::from_millis(10), keyring.current_public_key(&ks)).await;
+    assert!(cancelled.is_err());
+    assert_eq!(source.in_flight.load(Ordering::SeqCst), 0);
+    assert!(keyring.inner.lock().loading.is_empty());
 }

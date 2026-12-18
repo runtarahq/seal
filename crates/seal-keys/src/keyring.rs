@@ -44,6 +44,8 @@ pub struct KeyringConfig {
     pub max_live_keys: usize,
     /// The most unknown keysets remembered.
     pub max_tracked_keysets: usize,
+    /// The most fetches from the key source at once.
+    pub fetch_concurrency: usize,
     /// The most unwraps at once.
     pub unwrap_concurrency: usize,
     /// How long a fetch, or waiting for room for keys, may take.
@@ -65,6 +67,7 @@ impl Default for KeyringConfig {
             max_keys_per_keyset: 16,
             max_live_keys: 4096,
             max_tracked_keysets: 4096,
+            fetch_concurrency: 16,
             unwrap_concurrency: 8,
             fetch_timeout: Duration::from_secs(10),
             maintenance_tick: Duration::from_secs(1),
@@ -101,6 +104,7 @@ impl KeyringConfig {
             self.max_loaded_keysets,
             self.max_keys_per_keyset,
             self.max_tracked_keysets,
+            self.fetch_concurrency,
             self.unwrap_concurrency,
         ];
         if positive.contains(&0) || self.maintenance_tick.is_zero() {
@@ -161,12 +165,34 @@ struct State {
     loading: HashMap<KeysetId, Arc<tokio::sync::Mutex<()>>>,
 }
 
+/// Removes a keyset's load lock when the last waiter leaves, including if cancelled.
+struct LoadingSlot<'a> {
+    inner: &'a Inner,
+    keyset: KeysetId,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for LoadingSlot<'_> {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock();
+        if state
+            .loading
+            .get(&self.keyset)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.lock))
+            && Arc::strong_count(&self.lock) <= 2
+        {
+            state.loading.remove(&self.keyset);
+        }
+    }
+}
+
 struct Inner {
     source: Arc<dyn KeySource>,
     wraps: KeyWraps,
     config: KeyringConfig,
     state: Mutex<State>,
     live: Arc<Semaphore>,
+    fetches: Semaphore,
     unwraps: Semaphore,
     /// Held while a key is added, so that two rotations here cannot both pass the limit.
     adding: tokio::sync::Mutex<()>,
@@ -204,6 +230,7 @@ impl Keyring {
             config,
             state: Mutex::new(State::default()),
             live: Arc::new(Semaphore::new(config.max_live_keys)),
+            fetches: Semaphore::new(config.fetch_concurrency),
             unwraps: Semaphore::new(config.unwrap_concurrency),
             adding: tokio::sync::Mutex::new(()),
         });
@@ -369,9 +396,16 @@ impl Inner {
     }
 
     async fn fetch(&self, keyset: &KeysetId) -> Result<Vec<WrappedKey>, KeyError> {
-        tokio::time::timeout(self.config.fetch_timeout, self.source.wrapped_keys(keyset))
-            .await
-            .map_err(|_| KeyError::Unavailable)?
+        tokio::time::timeout(self.config.fetch_timeout, async {
+            let _slot = self
+                .fetches
+                .acquire()
+                .await
+                .map_err(|_| KeyError::Unavailable)?;
+            self.source.wrapped_keys(keyset).await
+        })
+        .await
+        .map_err(|_| KeyError::Unavailable)?
     }
 
     /// A loaded keyset that is not stale. Only a caller's use marks it used, never a
@@ -407,18 +441,16 @@ impl Inner {
     /// `force`, a keyset someone else loaded meanwhile is used as it is.
     async fn load(&self, keyset: &KeysetId, force: bool) -> Result<Arc<Generation>, KeyError> {
         let lock = Arc::clone(self.lock().loading.entry(keyset.clone()).or_default());
-        let result = {
-            let _guard = lock.lock().await;
-            match (force, self.loaded(keyset, false)?) {
-                (false, Some(generation)) => Ok(generation),
-                _ => self.load_locked(keyset).await,
-            }
+        let slot = LoadingSlot {
+            inner: self,
+            keyset: keyset.clone(),
+            lock,
         };
-        let mut state = self.lock();
-        if Arc::strong_count(&lock) <= 2 {
-            state.loading.remove(keyset);
+        let _guard = slot.lock.lock().await;
+        match (force, self.loaded(keyset, false)?) {
+            (false, Some(generation)) => Ok(generation),
+            _ => self.load_locked(keyset).await,
         }
-        result
     }
 
     async fn load_locked(&self, keyset: &KeysetId) -> Result<Arc<Generation>, KeyError> {

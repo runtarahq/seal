@@ -383,6 +383,55 @@ async fn a_secret_in_the_path_reaches_the_provider_and_is_not_recorded_or_reflec
     assert_eq!(provider.received().len(), 1);
 }
 
+/// A provider decodes a path segment before acting on it, so an error or redirect may
+/// echo the raw secret rather than the percent-encoded form written on the wire.
+#[tokio::test]
+async fn a_decoded_path_secret_reflected_by_the_provider_is_not_passed_on() {
+    let provider = MockProvider::plain().await;
+    let harness = Harness::new();
+    let policy = plain_policy(&provider, &json!({ "path": { "prefix": "/bot{}" } }));
+    let raw = b"tok/en?canary#1";
+    let token = harness.seal("token", raw, &policy);
+    provider.respond(
+        "/bottok%2Fen%3Fcanary%231/redirect",
+        CannedResponse {
+            status: 301,
+            headers: vec![
+                (
+                    "location".to_owned(),
+                    "https://api.example.com/tok/en?canary#1/next".to_owned(),
+                ),
+                ("x-kept".to_owned(), "yes".to_owned()),
+            ],
+            body: Vec::new(),
+        },
+    );
+    provider.respond(
+        "/bottok%2Fen%3Fcanary%231/echo-decoded",
+        CannedResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: b"invalid token: tok/en?canary#1".to_vec(),
+        },
+    );
+
+    let response = harness
+        .get(&url(&provider, "/redirect"), &[("token", &token)])
+        .await
+        .unwrap();
+    assert_eq!(response.status, 301);
+    assert!(!response.headers.contains_key(header::LOCATION));
+    assert_eq!(response.headers["x-kept"], "yes");
+    read_body(response).await.unwrap();
+
+    let response = harness
+        .get(&url(&provider, "/echo-decoded"), &[("token", &token)])
+        .await
+        .unwrap();
+    let error = read_body(response).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ResponseUnparseable);
+}
+
 /// A rule for the names under a domain, as a provider with regional hosts needs: the
 /// credential goes to any of them, to the host the caller named, and nowhere else.
 #[tokio::test]
