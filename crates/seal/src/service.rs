@@ -290,14 +290,17 @@ impl Service {
     /// one. Every attempt leaves an audit record.
     async fn destroy(&self, request: Request<KeysetRequest>) -> Result<Response<Empty>, Status> {
         let caller = self.caller(&request)?;
+        // Within its rate whether or not it may: destroying a keyset costs the key
+        // source a request and writes an audit record.
+        if !self.per_caller.allow(&caller.name) {
+            return Err(refusal(ErrorCode::LimitExceeded, "over the caller's rate"));
+        }
+        self.audit_ready()?;
         let name = request.into_inner().keyset;
         let keyset = KeysetId::new(name.clone()).ok();
         let allowed =
             caller.destroy_keysets && keyset.as_ref().is_none_or(|keyset| caller.may_use(keyset));
         if !allowed {
-            if !self.per_caller.allow(&caller.name) {
-                return Err(refusal(ErrorCode::LimitExceeded, "over the caller's rate"));
-            }
             // Only a keyset that is an identifier goes in the record.
             let recorded = keyset.map(|keyset| keyset.to_string()).unwrap_or_default();
             return Err(self.denied(
@@ -308,7 +311,6 @@ impl Service {
             ));
         }
         let keyset = keyset.ok_or_else(|| bad("the keyset is not valid"))?;
-        self.audit_ready()?;
         let result = self.keyring.destroy(&keyset).await;
         self.audit_admin(
             "destroy_keyset",
@@ -1787,5 +1789,106 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::Release);
         service.destroy_keyset(request("acme")).await.unwrap();
         assert!(keyring.public_keys(&acme).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn allowed_and_refused_destroy_keyset_calls_are_rate_limited() {
+        let directory = tempfile::tempdir().unwrap();
+        let kek = directory.path().join("kek");
+        crate::cli::create_wrapping_key(&kek).unwrap();
+        let config = crate::config::Config::parse(&format!(
+            r#"
+            [listen]
+            unix = "/unused"
+
+            [[callers]]
+            name = "offboarding"
+            unix_uid = 990
+            keysets = ["*"]
+            destroy_keysets = true
+
+            [[callers]]
+            name = "app"
+            unix_uid = 991
+            keysets = ["*"]
+
+            [keys]
+            source = {{ dir = {keys:?} }}
+            wrap = {{ file = {kek:?} }}
+            lock_memory = "off"
+
+            [limits]
+            rate_per_caller = "1/m"
+            "#,
+            keys = directory.path().join("keys"),
+        ))
+        .unwrap();
+        let (source, wrap) = crate::serve::key_parts(&config).unwrap();
+        let keyring = Keyring::new(source, wrap, config.keyring()).unwrap();
+        let first = KeysetId::new("first").unwrap();
+        let second = KeysetId::new("second").unwrap();
+        keyring.generate(&first).await.unwrap();
+        keyring.generate(&second).await.unwrap();
+
+        let audit = Arc::new(NotReady::default());
+        let sink: Arc<dyn AuditSink> = Arc::clone(&audit) as Arc<dyn AuditSink>;
+        let broker = Broker::new(
+            crate::serve::broker_config(&config).unwrap(),
+            Arc::new(keyring.clone()),
+            seal_broker::Environment::production(Arc::clone(&sink)).unwrap(),
+        )
+        .unwrap();
+        let service = Service::new(
+            Arc::new(broker),
+            keyring.clone(),
+            Arc::new(CallerMap::new(&config.callers)),
+            sink,
+            ServiceLimits {
+                max_concurrent_streams: 8,
+                rate_per_caller: config.limits.rate_per_caller,
+                rate_per_keyset: config.limits.rate_per_keyset,
+                max_tracked_keysets: 16,
+                head_timeout: Duration::from_secs(1),
+            },
+            ServiceInfo {
+                mode: "unix",
+                buffer_cap: 1 << 20,
+            },
+        );
+        let request = |uid: u32, keyset: &str| {
+            let mut request = Request::new(KeysetRequest {
+                keyset: keyset.to_owned(),
+            });
+            request.extensions_mut().insert(Identity::Uid(uid));
+            request
+        };
+
+        // First allowed destroy succeeds; second exceeds the caller's rate without
+        // touching the keyset or writing another audit record.
+        service.destroy_keyset(request(990, "first")).await.unwrap();
+        let written = audit.records.lock().unwrap().len();
+        let limited = service
+            .destroy_keyset(request(990, "second"))
+            .await
+            .unwrap_err();
+        assert_eq!(limited.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            limited.metadata().get(ERROR_CODE_METADATA).unwrap(),
+            ErrorCode::LimitExceeded.as_str()
+        );
+        assert_eq!(audit.records.lock().unwrap().len(), written);
+        assert_eq!(keyring.public_keys(&second).await.unwrap().len(), 1);
+
+        // Refused destroy calls remain bounded by the caller's rate too.
+        let denied = service
+            .destroy_keyset(request(991, "second"))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        let limited = service
+            .destroy_keyset(request(991, "second"))
+            .await
+            .unwrap_err();
+        assert_eq!(limited.code(), tonic::Code::ResourceExhausted);
     }
 }
