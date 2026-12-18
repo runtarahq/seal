@@ -21,7 +21,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 # Already in the tree under `russh`; bridged to `seal::log` so `RUST_LOG=russh=debug` works.
-log = "0.4"
+log = { version = "0.4", features = ["std"] }
 nix = { version = "0.31", features = ["mman", "process", "resource", "user"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 seal-broker.workspace = true
