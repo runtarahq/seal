@@ -81,11 +81,11 @@ pub struct Outgoing {
     pub injected: Vec<Zeroizing<Vec<u8>>>,
 }
 
-/// The shortest secret in a header or the query that response headers are searched
-/// for. A shorter one would match by chance and take ordinary headers with it.
+/// The shortest secret that responses are searched for. A shorter one would match by
+/// chance and take ordinary headers or bodies with it.
 pub const MIN_REFLECTED_SECRET: usize = 8;
 
-/// Keeps a secret written into a header or the query, to search response headers for.
+/// Keeps a secret written into the request, to search response headers and bodies for.
 fn remember(injected: &mut Vec<Zeroizing<Vec<u8>>>, written: &[u8]) {
     if written.len() >= MIN_REFLECTED_SECRET && !injected.iter().any(|seen| **seen == written) {
         injected.push(Zeroizing::new(written.to_vec()));
@@ -339,7 +339,8 @@ pub fn build_head(
                 path.push_str(after);
                 path.push_str(&path_and_query);
                 path_and_query = path;
-                injected.push(written);
+                remember(&mut injected, &written);
+                secret.expose(|bytes| remember(&mut injected, bytes));
             }
             Inject::FormField { name } => {
                 form.push((name.clone(), secret.expose(|b| Zeroizing::new(b.to_vec()))));

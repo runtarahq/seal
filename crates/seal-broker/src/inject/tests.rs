@@ -114,21 +114,21 @@ fn a_path_injection_goes_before_the_callers_path() {
 
     let head = head_for(&path("/v1/{}/api"), b"key", URL, &HeaderMap::new()).unwrap();
     assert_eq!(&*head.path_and_query, "/v1/key/api/v2/orders");
+    assert!(head.injected.is_empty());
 }
 
 #[test]
 fn a_secret_in_a_path_cannot_add_a_segment_or_end_the_path() {
-    let head = head_for(
-        &path("/bot{}"),
-        b"a/../b?c#d%2e e\xff",
-        URL,
-        &HeaderMap::new(),
-    )
-    .unwrap();
+    let raw = b"a/../b?c#d%2e e\xff";
+    let encoded = b"a%2F..%2Fb%3Fc%23d%252e%20e%FF";
+    let head = head_for(&path("/bot{}"), raw, URL, &HeaderMap::new()).unwrap();
     assert_eq!(
         &*head.path_and_query,
         "/bota%2F..%2Fb%3Fc%23d%252e%20e%FF/v2/orders"
     );
+    assert_eq!(head.injected.len(), 2);
+    assert_eq!(head.injected[0].as_slice(), encoded);
+    assert_eq!(head.injected[1].as_slice(), raw);
 }
 
 #[test]
