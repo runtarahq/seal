@@ -918,6 +918,46 @@ mod encrypt_tests {
     }
 
     #[test]
+    fn the_key_id_is_the_certificate_hash_when_the_policy_asks_for_it() {
+        let ca = TestPki::new("encryption CA");
+        let issued = encryption_certificate(&ca);
+        let pin = seal_format::policy::SpkiPin::of_public_key(&issued.spki_der);
+        let inject = json!({ "encrypt": {
+            "plaintext": "{}",
+            "scheme": "rsa_oaep_sha256",
+            "recipient": { "pinned": {
+                "spki_sha256": [pin.as_str()],
+                "from": { "json_field": "/recipientCertificate" },
+            } },
+            "into": { "json_field": "/encryptedToken" },
+            "key_id_into": {
+                "target": { "json_field": "/publicKeyId" },
+                "encoding": "cert_sha256_base64",
+            },
+        } });
+        let body = caller_body(&issued.cert_pem);
+        let outgoing = head_with(&inject, b"the-secret", &body).unwrap();
+        let written =
+            apply_to_body(outgoing.body.as_ref().unwrap(), &outgoing.headers, &body).unwrap();
+        let document: Value = serde_json::from_slice(&written).unwrap();
+
+        let expected = {
+            use aws_lc_rs::digest;
+            let hash: [u8; 32] = digest::digest(&digest::SHA256, issued.cert_der.as_ref())
+                .as_ref()
+                .try_into()
+                .unwrap();
+            STANDARD.encode(hash)
+        };
+        assert_eq!(document["publicKeyId"], expected.as_str());
+        // And not the SPKI's, which is what the other encoding writes.
+        assert_ne!(
+            document["publicKeyId"],
+            pin.as_str().trim_start_matches("sha256//")
+        );
+    }
+
+    #[test]
     fn a_caller_value_that_is_missing_or_too_long_is_a_bad_request() {
         let ca = TestPki::new("encryption CA");
         let issued = encryption_certificate(&ca);

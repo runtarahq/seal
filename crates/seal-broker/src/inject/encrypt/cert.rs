@@ -572,3 +572,74 @@ fn string_of(value: Value<'_>) -> Option<String> {
 pub(crate) fn base64_of(hash: &[u8; 32]) -> Zeroizing<String> {
     Zeroizing::new(STANDARD.encode(hash))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attribute(tag: u8, contents: &'static [u8]) -> Value<'static> {
+        Value {
+            tag,
+            contents,
+            written: contents,
+        }
+    }
+
+    #[test]
+    fn an_object_identifier_is_written_as_its_arcs() {
+        assert_eq!(dotted_oid(&[0x55, 0x04, 0x03]).as_deref(), Some("2.5.4.3"));
+        assert_eq!(dotted_oid(&[0x55, 0x04, 0x61]).as_deref(), Some("2.5.4.97"));
+        assert_eq!(
+            dotted_oid(&[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]).as_deref(),
+            Some("1.3.6.1.5.5.7.3.2")
+        );
+        // 2.9 is one byte: 40 * 2 + 9.
+        assert_eq!(dotted_oid(&[0x59, 0x10]).as_deref(), Some("2.9.16"));
+        // A leading 0x80 padding byte is not canonical DER, and an empty OID is nothing.
+        assert_eq!(dotted_oid(&[0x80, 0x01]), None);
+        assert_eq!(dotted_oid(&[]), None);
+    }
+
+    #[test]
+    fn an_attribute_value_is_decoded_from_the_string_types_x520_names() {
+        assert_eq!(
+            string_of(attribute(0x0C, b"caf\xc3\xa9")).as_deref(),
+            Some("café")
+        );
+        assert_eq!(
+            string_of(attribute(0x13, b"VATXX-0000000000")).as_deref(),
+            Some("VATXX-0000000000")
+        );
+        assert_eq!(
+            string_of(attribute(0x16, b"a@example.com")).as_deref(),
+            Some("a@example.com")
+        );
+        assert_eq!(
+            string_of(attribute(0x12, b"12345")).as_deref(),
+            Some("12345")
+        );
+        assert_eq!(
+            string_of(attribute(0x14, b"plain")).as_deref(),
+            Some("plain")
+        );
+        // BMPString and UniversalString are UTF-16 and UTF-32, which is how a name with
+        // an accent may arrive.
+        assert_eq!(
+            string_of(attribute(0x1E, &[0x00, 0x41])).as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            string_of(attribute(0x1E, &[0x03, 0xA9])).as_deref(),
+            Some("Ω")
+        );
+        assert_eq!(
+            string_of(attribute(0x1C, &[0x00, 0x00, 0x00, 0x41])).as_deref(),
+            Some("A")
+        );
+        // A type X.520 does not name, and a BMPString with half a character, are both
+        // nothing: the attribute is then missing, and a policy that names it refuses.
+        assert_eq!(string_of(attribute(0x17, b"2026")), None);
+        assert_eq!(string_of(attribute(0x1E, &[0x00])), None);
+        assert_eq!(string_of(attribute(0x0C, b"\xff")), None);
+    }
+}
