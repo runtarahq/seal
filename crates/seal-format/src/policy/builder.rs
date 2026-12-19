@@ -11,9 +11,10 @@
 use std::collections::BTreeMap;
 
 use super::{
-    AwsScope, AzureService, Definition, Destination, FtpsTls, HmacHash, Host, Inject, JwtAlg,
-    JwtAudience, JwtClaims, JwtHeader, Part, PayloadMode, PgTls, Policy, ResponseFormat, Rule,
-    Scheme, SealResponse, SealedField, SshHostKey, Verify,
+    AwsScope, AzureService, Definition, Destination, EncryptKeyId, EncryptRecipient, EncryptSource,
+    EncryptTarget, FtpsTls, HmacHash, Host, Inject, JwtAlg, JwtAudience, JwtClaims, JwtHeader,
+    KeyIdEncoding, KeyUsageBit, Part, PayloadMode, PgTls, Policy, ResponseFormat, Rule, Scheme,
+    SealResponse, SealedField, SshHostKey, Verify,
 };
 use crate::error::FormatError;
 use crate::id::{FieldName, PolicyName};
@@ -116,6 +117,109 @@ pub struct OAuthPolicies {
 /// Returns [`FormatError::InvalidPolicy`] if `api_base` is not a valid `https` URL.
 pub fn bearer(api_base: &str) -> Result<Policy, FormatError> {
     finish(Policy::from_rule(bearer_rule(api_base)?))
+}
+
+/// The terms a certificate the caller sends is held to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificateTerms {
+    /// The certificates to chain to, one to eight, in PEM.
+    pub anchors: Vec<String>,
+    /// Subject attributes the certificate must carry, by dotted OID.
+    pub subject: Vec<(String, String)>,
+    /// The key usage bits the certificate must have.
+    pub key_usage: Vec<KeyUsageBit>,
+    /// Extended key usages, by dotted OID, at least one of which it must carry.
+    pub eku: Vec<String>,
+}
+
+/// An `encrypt` rule whose key is a certificate the caller sends, which must chain to
+/// one of `terms::anchors`.
+///
+/// The plaintext is `template`; `endpoint` is where the ciphertext may go, and must be
+/// `https`. `from` is the pointer in the caller's JSON body that holds the certificate,
+/// and `into` the pointer the ciphertext is written to.
+///
+/// # Errors
+///
+/// Returns [`FormatError::InvalidPolicy`] if the endpoint is not a valid `https` URL, or
+/// any part of the rule is one validation refuses.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_certificate(
+    endpoint: &str,
+    template: &str,
+    from: &str,
+    into: &str,
+    terms: &CertificateTerms,
+    key_id_into: Option<(&str, KeyIdEncoding)>,
+) -> Result<Policy, FormatError> {
+    // Refused here, before the rule exists, so a caller sees the same message a
+    // written policy gets.
+    super::EncryptTemplate::parse(template)?;
+    let recipient = EncryptRecipient::Certificate {
+        from: EncryptSource::JsonField(from.to_owned()),
+        intermediates_from: None,
+        anchors: terms.anchors.clone(),
+        subject: terms.subject.iter().cloned().collect(),
+        key_usage: terms.key_usage.clone(),
+        eku: terms.eku.clone(),
+    };
+    let key_id_into = key_id_into.map(|(pointer, encoding)| EncryptKeyId {
+        target: EncryptTarget::JsonField(pointer.to_owned()),
+        encoding,
+    });
+    let rule = Rule::new(
+        exact_endpoint(endpoint)?,
+        Inject::Encrypt {
+            plaintext: template.to_owned(),
+            scheme: super::EncryptScheme::RsaOaepSha256,
+            recipient,
+            into: EncryptTarget::JsonField(into.to_owned()),
+            key_id_into,
+        },
+    );
+    finish(Policy::from_rule(rule))
+}
+
+/// An `encrypt` rule whose key is pinned: `from` is the pointer in the caller's JSON
+/// body that holds the key's DER `SubjectPublicKeyInfo`, or a certificate to take it
+/// from, in base64 DER or PEM.
+///
+/// # Errors
+///
+/// Returns [`FormatError::InvalidPolicy`] if the endpoint is not a valid `https` URL, or
+/// any part of the rule is one validation refuses.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_pinned(
+    endpoint: &str,
+    template: &str,
+    from: &str,
+    into: &str,
+    spki_sha256: &[&str],
+    key_id_into: Option<(&str, KeyIdEncoding)>,
+) -> Result<Policy, FormatError> {
+    super::EncryptTemplate::parse(template)?;
+    let pins = spki_sha256
+        .iter()
+        .map(|pin| super::SpkiPin::new(*pin))
+        .collect::<Result<Vec<_>, _>>()?;
+    let key_id_into = key_id_into.map(|(pointer, encoding)| EncryptKeyId {
+        target: EncryptTarget::JsonField(pointer.to_owned()),
+        encoding,
+    });
+    let rule = Rule::new(
+        exact_endpoint(endpoint)?,
+        Inject::Encrypt {
+            plaintext: template.to_owned(),
+            scheme: super::EncryptScheme::RsaOaepSha256,
+            recipient: EncryptRecipient::Pinned {
+                spki_sha256: pins,
+                from: EncryptSource::JsonField(from.to_owned()),
+            },
+            into: EncryptTarget::JsonField(into.to_owned()),
+            key_id_into,
+        },
+    );
+    finish(Policy::from_rule(rule))
 }
 
 /// An API key sent in a header.

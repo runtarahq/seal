@@ -67,6 +67,13 @@ pub struct AuditRecord {
     pub exit_signal: Option<String>,
     /// For an FTPS rename: the new path. `path` has the one renamed.
     pub to: Option<String>,
+    /// For an `encrypt` injection: how the plaintext was encrypted, such as
+    /// `rsa_oaep_sha256`.
+    pub encrypt_scheme: Option<&'static str>,
+    /// For an `encrypt` injection: the fingerprint of the key it was encrypted to, in
+    /// base64. A public value, not a secret, and nothing of the plaintext or the
+    /// ciphertext.
+    pub key_id: Option<String>,
 }
 
 /// How a request ended.
@@ -228,6 +235,8 @@ mod tests {
             exit_status: None,
             exit_signal: None,
             to: None,
+            encrypt_scheme: None,
+            key_id: None,
         }
     }
 
@@ -248,12 +257,14 @@ mod tests {
                 "caller",
                 "code",
                 "command",
+                "encrypt_scheme",
                 "exit_signal",
                 "exit_status",
                 "expires_s",
                 "fields",
                 "host",
                 "item",
+                "key_id",
                 "keyset",
                 "method",
                 "ms",

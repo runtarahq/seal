@@ -457,6 +457,95 @@ Microsoft Entra and Okta document the token endpoint or the URL being called, Au
 its tenant URL with a trailing `/`, and Salesforce its login URL. A value's host need
 not match the destination's.
 
+### `encrypt`
+
+The secret is one part of a plaintext that seal encrypts to a key the policy vouches for,
+such as a provider's encryption certificate. The ciphertext goes into the request's body, and
+neither the plaintext nor the ciphertext is returned to the caller, who also never picks the key.
+
+The plaintext is a template: `{}` once, where the secret goes, and `{body:<pointer>}` for a
+scalar at an [RFC 6901](https://datatracker.ietf.org/doc/html/rfc6901) pointer in the caller's
+JSON body, at most four of them. Nothing else is special: a `{` or `}` that is not one of those
+refuses the policy, so a literal brace cannot be written. A caller value is a string as it
+decodes, or a number as it is written; anything else, or a missing one, refuses the request.
+
+`recipient` is either `certificate` or `pinned`. A `certificate` is the caller's end-entity
+certificate, at `from`, in PEM or base64 DER, with any intermediates at `intermediates_from` as
+a JSON array. seal chains it to one of `anchors` (PEM, up to eight), compares the `subject`
+attributes named by dotted OID, and requires every named `key_usage` bit and, if `eku` names any,
+at least one of them. A `pinned` recipient sends a key instead, whose DER `SubjectPublicKeyInfo`
+must hash to one of `spki_sha256`, written as [a pin is](#ftps) for FTPS. Both are checked before
+the secret is opened, and the certificate or key is removed from the body.
+
+`into` is where the ciphertext goes: `json_field` or `form_field`, nothing may already be there,
+and with a JSON body every other byte is kept as the caller wrote it. `key_id_into` also writes
+a fingerprint of the key, as `spki_sha256_base64` (the SHA-256 of the DER `SubjectPublicKeyInfo`)
+or `cert_sha256_base64` (of the whole DER certificate), in padded standard base64.
+
+The rule's destination must be `https`.
+
+```json
+{ "rules": [{
+  "destination": { "scheme": "https", "host": "api.example.com", "path": "/v2/auth/token" },
+  "inject": { "encrypt": {
+    "plaintext": "{}|{body:/timestampMs}",
+    "scheme": "rsa_oaep_sha256",
+    "recipient": { "certificate": {
+      "from": { "json_field": "/_recipientCertificate" },
+      "intermediates_from": { "json_field": "/_certificateChain" },
+      "anchors": ["-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ...\n-----END CERTIFICATE-----\n"],
+      "subject": { "2.5.4.97": "VATXX-0000000000" },
+      "key_usage": ["keyEncipherment"],
+      "eku": ["1.3.6.1.5.5.7.3.4"]
+    } },
+    "into": { "json_field": "/encryptedToken" },
+    "key_id_into": { "target": { "json_field": "/publicKeyId" }, "encoding": "spki_sha256_base64" }
+  } }
+}] }
+```
+
+For a key that never changes, pin it instead:
+
+```json
+{ "rules": [{
+  "destination": { "scheme": "https", "host": "api.example.com", "path": "/v2/payments" },
+  "inject": { "encrypt": {
+    "plaintext": "{}",
+    "scheme": "rsa_oaep_sha256",
+    "recipient": { "pinned": {
+      "spki_sha256": ["sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="],
+      "from": { "json_field": "/_publicKey" }
+    } },
+    "into": { "json_field": "/encrypted" }
+  } }
+}] }
+```
+
+| Option | Meaning |
+|---|---|
+| `plaintext` | The template: `{}` once for the secret, `{body:<pointer>}` for a caller value, at most four, and no other braces |
+| `scheme` | `rsa_oaep_sha256`: RSAES-OAEP with SHA-256 and MGF1-SHA-256, and an empty label |
+| `recipient.certificate` | The key comes from a certificate the caller sends |
+| `recipient.certificate.from` | The pointer that holds the end-entity certificate, in PEM or base64 DER |
+| `recipient.certificate.intermediates_from` | Optional pointer that holds a JSON array of intermediate certificates |
+| `recipient.certificate.anchors` | One to eight certificates, in PEM, one of which must sign the chain. Validation checks only that each is PEM; the certificate is parsed when a request uses it, as with the Postgres and FTPS CAs |
+| `recipient.certificate.subject` | Attributes the subject must carry, each named by its dotted OID, with the exact value |
+| `recipient.certificate.key_usage` | One or more of `digitalSignature`, `nonRepudiation`, `keyEncipherment`, `dataEncipherment` and `keyAgreement`, all of which must be set |
+| `recipient.certificate.eku` | Optional dotted OIDs, at least one of which the certificate must carry |
+| `recipient.pinned` | The key comes from the caller, and must hash to one of `spki_sha256` |
+| `recipient.pinned.from` | The pointer that holds the key: its DER `SubjectPublicKeyInfo`, or a certificate to take it from, in PEM or base64 DER |
+| `recipient.pinned.spki_sha256` | One to eight pins |
+| `into` | Where the ciphertext goes: `{ "json_field": "/encrypted" }`, where nothing may already be. The body is JSON, because the key material is read from it |
+| `key_id_into` | Optional `{ "target": …, "encoding": … }`: a fingerprint of the key, written where `target` says |
+| `key_id_into.target` | `json_field`, as `into` is |
+| `key_id_into.encoding` | `spki_sha256_base64`, of the key's DER `SubjectPublicKeyInfo`, or `cert_sha256_base64`, of the whole certificate |
+
+An encryption key is public, so a certificate the policy does not check would let a caller read
+the secret. Name an anchor and, where the provider's certificate is known, its subject and key
+usage. What the ciphertext is worth is what the plaintext lets a provider do with the secret:
+seal refuses a plaintext over 256 bytes, and a caller value over 256 bytes, whichever part
+is too long.
+
 ### `pg_password`
 
 SCRAM-SHA-256 is always allowed. The others only run over TLS.
@@ -917,6 +1006,8 @@ plain HTTP and private addresses have to be written out. An endpoint's host may 
 | `ssh_key(host, port, user, host_keys)` | An SSH private key, for a server holding one of `host_keys` |
 | `ssh_password(host, port, user, host_keys)` | An SSH password, for a server holding one of `host_keys` |
 | `ftp_password(host, port, user, implicit_tls, tls)` | An FTP password, for an FTPS server whose certificate `tls` verifies |
+| `encrypt_certificate(endpoint, template, from, into, terms, key_id_into)` | An encrypted plaintext, under a certificate the caller sends, which must chain to `terms.anchors` and carry `terms.subject` and `terms.key_usage` |
+| `encrypt_pinned(endpoint, template, from, into, spki_sha256, key_id_into)` | The same, under a key whose DER `SubjectPublicKeyInfo` is pinned |
 
 A part of a composite credential comes from a `PartSource`: `Literal` fixes it in the policy,
 `Plain` lists it in `plain`, and `Sealed` generates a companion policy for that field, returned

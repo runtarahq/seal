@@ -6,6 +6,7 @@
 
 pub mod azure;
 pub mod civil;
+pub mod encrypt;
 pub mod jwt;
 pub mod sigv4;
 
@@ -150,15 +151,27 @@ pub enum BodyInjection {
     Form(Vec<(String, Zeroizing<Vec<u8>>)>),
     /// Locations in a JSON body.
     Json(Vec<(String, Zeroizing<Vec<u8>>)>),
+    /// A ciphertext, and a key id, written into a JSON body whose other bytes are kept
+    /// as the caller wrote them.
+    Encrypt(Vec<encrypt::Encrypted>),
 }
 
 impl std::fmt::Debug for BodyInjection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (kind, entries) = match self {
-            Self::Form(entries) => ("Form", entries),
-            Self::Json(entries) => ("Json", entries),
+        let (kind, names): (&str, Vec<&str>) = match self {
+            Self::Form(entries) => (
+                "Form",
+                entries.iter().map(|(name, _)| name.as_str()).collect(),
+            ),
+            Self::Json(entries) => (
+                "Json",
+                entries.iter().map(|(name, _)| name.as_str()).collect(),
+            ),
+            Self::Encrypt(parts) => (
+                "Encrypt",
+                parts.iter().map(|part| part.into.as_str()).collect(),
+            ),
         };
-        let names: Vec<&String> = entries.iter().map(|(name, _)| name).collect();
         f.debug_tuple(kind).field(&names).finish()
     }
 }
@@ -232,6 +245,7 @@ pub fn build_head(
     caller_headers: &HeaderMap,
     sources: &Sources<'_>,
     now: SystemTime,
+    body: Option<&[u8]>,
 ) -> Result<Outgoing, BrokerError> {
     let mut headers = clean_caller_headers(caller_headers)?;
     let host = HeaderValue::from_str(&target.authority())
@@ -251,6 +265,7 @@ pub fn build_head(
     let mut json = Vec::new();
     let mut signing = None;
     let mut client_cert = None;
+    let mut encrypted = Vec::new();
     let mut injected = Vec::new();
 
     for injection in &plan.injections {
@@ -405,6 +420,26 @@ pub fn build_head(
                     ));
                 }
             }
+            Inject::Encrypt { .. } => {
+                let terms = encrypt::Plan::of(&injection.inject).ok_or_else(|| {
+                    BrokerError::for_field(
+                        ErrorCode::PolicyDenied,
+                        "an encryption rule cannot be performed",
+                        &injection.field,
+                    )
+                })?;
+                let body = body.ok_or_else(|| {
+                    BrokerError::for_field(
+                        ErrorCode::PolicyDenied,
+                        "an encryption rule needs the body it reads",
+                        &injection.field,
+                    )
+                })?;
+                encrypted.push(terms.encrypt(secret, body, now, &injection.field)?);
+                // The plaintext is not kept, and the ciphertext is not the secret: only
+                // the secret itself is searched for in the response.
+                secret.expose(|bytes| remember(&mut injected, bytes));
+            }
             Inject::AwsSigv4 {
                 region,
                 service,
@@ -492,16 +527,28 @@ pub fn build_head(
         path_and_query.push('?');
         path_and_query.push_str(&query);
     }
-    let body = match (form.is_empty(), json.is_empty()) {
-        (true, true) => None,
-        (false, true) => Some(BodyInjection::Form(form)),
-        (true, false) => Some(BodyInjection::Json(json)),
-        (false, false) => {
+    let body = if encrypted.is_empty() {
+        match (form.is_empty(), json.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some(BodyInjection::Form(form)),
+            (true, false) => Some(BodyInjection::Json(json)),
+            (false, false) => {
+                return Err(BrokerError::new(
+                    ErrorCode::Conflict,
+                    "rules inject into both a form and a JSON body",
+                ));
+            }
+        }
+    } else {
+        // An encrypted plaintext is built from the body, and the body is written back
+        // in one pass, so another injection into it would have to be ordered with it.
+        if !form.is_empty() || !json.is_empty() {
             return Err(BrokerError::new(
                 ErrorCode::Conflict,
-                "rules inject into both a form and a JSON body",
+                "an encryption cannot go with another body injection",
             ));
         }
+        Some(BodyInjection::Encrypt(encrypted))
     };
     Ok(Outgoing {
         path_and_query,
@@ -720,6 +767,17 @@ pub fn apply_to_body(
             }
             apply_to_json(fields, body)
         }
+        BodyInjection::Encrypt(parts) => {
+            // The certificate the plaintext is encrypted to is read from the body, so
+            // the body is JSON.
+            if !media_type_is(headers, is_json) {
+                return Err(BrokerError::new(
+                    ErrorCode::BadRequest,
+                    "an encrypted field needs a JSON body",
+                ));
+            }
+            apply_to_encrypted(parts, body)
+        }
     }
 }
 
@@ -781,6 +839,43 @@ fn apply_to_form(
         output.push(b'=');
         output.extend(form_urlencoded::byte_serialize(value).flat_map(str::bytes));
     }
+    Ok(output)
+}
+
+/// Writes ciphertexts and key ids into a JSON body, and removes the key material the
+/// caller sent, keeping every other value as it was written.
+fn apply_to_encrypted(
+    parts: &[encrypt::Encrypted],
+    body: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, BrokerError> {
+    let mut document = Node::parse(body)
+        .ok_or_else(|| BrokerError::new(ErrorCode::BadRequest, "body is not valid JSON"))?;
+    if !document.is_object() {
+        return Err(BrokerError::new(
+            ErrorCode::BadRequest,
+            "a JSON body must be an object to have fields injected",
+        ));
+    }
+    if mentions_number_token(body) {
+        return Err(BrokerError::new(
+            ErrorCode::BadRequest,
+            "the body has a value that means different things to different readers",
+        ));
+    }
+    let unreadable = |_| BrokerError::new(ErrorCode::BadRequest, "body is not valid JSON");
+    for part in parts {
+        for pointer in &part.removes {
+            document.remove_at(pointer).map_err(unreadable)?;
+        }
+        insert_at_pointer(&mut document, &part.into, &part.ciphertext)?;
+        if let (Some(pointer), Some(key_id)) = (&part.key_id_into, &part.key_id) {
+            insert_at_pointer(&mut document, pointer, key_id)?;
+        }
+    }
+    let mut output = Zeroizing::new(Vec::with_capacity(body.len() + 256));
+    document
+        .write(&mut output)
+        .map_err(|_| BrokerError::new(ErrorCode::Internal, "could not write JSON"))?;
     Ok(output)
 }
 

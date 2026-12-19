@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::id::FieldName;
 
+use super::encrypt::{is_dotted_oid, pointers_overlap};
 use super::{
-    AwsScope, Definition, Destination, FtpsTls, Inject, JwtAudience, JwtClaims, JwtHeader,
-    MAX_INTAKE_OUTPUTS, MAX_POLICY_BYTES, Part, PgTls, Policy, ResponseFormat, Rule, RuleLimits,
-    Scheme, SealResponse,
+    AwsScope, Definition, Destination, EncryptRecipient, EncryptSource, EncryptTarget, FtpsTls,
+    Inject, JwtAudience, JwtClaims, JwtHeader, MAX_ANCHORS, MAX_BODY_VALUES, MAX_EKU,
+    MAX_INTAKE_OUTPUTS, MAX_POLICY_BYTES, MAX_SUBJECT_ATTRIBUTES, Part, PgTls, Policy,
+    ResponseFormat, Rule, RuleLimits, Scheme, SealResponse,
 };
 use crate::error::FormatError;
 use crate::id::PolicyName;
@@ -460,6 +462,54 @@ fn inject(inject: &Inject) -> Result<(), FormatError> {
         | Inject::SshPassword {}
         | Inject::FtpPassword {}
         | Inject::Companion { .. } => Ok(()),
+        Inject::Encrypt {
+            plaintext,
+            recipient,
+            into,
+            key_id_into,
+            ..
+        } => {
+            require(
+                plaintext.len() <= MAX_NAME_BYTES,
+                "a plaintext template is too long",
+            )?;
+            let template = super::EncryptTemplate::parse(plaintext)?;
+            require(
+                template.pointers().count() <= MAX_BODY_VALUES,
+                "a plaintext template reads too many caller values",
+            )?;
+            encrypt_target(into)?;
+            let mut written: Vec<&str> = target_pointer(into).into_iter().collect();
+            if let Some(key_id) = key_id_into {
+                encrypt_target(&key_id.target)?;
+                written.extend(target_pointer(&key_id.target));
+            }
+            // What the template reads must not be what the injection writes, nor where
+            // it reads the key from: the plaintext would then depend on the ciphertext,
+            // or on the certificate it is encrypted to.
+            let mut read: Vec<&str> = Vec::new();
+            match recipient {
+                EncryptRecipient::Pinned { from, .. } => read.push(source_pointer(from)),
+                EncryptRecipient::Certificate {
+                    from,
+                    intermediates_from,
+                    ..
+                } => {
+                    read.push(source_pointer(from));
+                    read.extend(intermediates_from.as_ref().map(source_pointer));
+                }
+            }
+            let held: Vec<&str> = written.into_iter().chain(read).collect();
+            for pointer in template.pointers() {
+                for other in &held {
+                    require(
+                        !pointers_overlap(pointer, other),
+                        "a plaintext template reads what the injection writes or reads",
+                    )?;
+                }
+            }
+            encrypt_recipient(recipient)
+        }
     }
 }
 
@@ -468,6 +518,110 @@ fn presign(terms: &super::Presign) -> Result<(), FormatError> {
         (1..=super::MAX_PRESIGN_EXPIRY_S).contains(&terms.max_expiry_s),
         "a presigned URL lasts between a second and seven days",
     )
+}
+
+/// The key an `encrypt` rule vouches for, and the terms it is held to.
+fn encrypt_recipient(recipient: &EncryptRecipient) -> Result<(), FormatError> {
+    match recipient {
+        EncryptRecipient::Pinned { spki_sha256, from } => {
+            require(
+                !spki_sha256.is_empty() && spki_sha256.len() <= MAX_CERTIFICATE_PINS,
+                "a pinned recipient lists between 1 and 8 keys",
+            )?;
+            for (index, pin) in spki_sha256.iter().enumerate() {
+                require(
+                    !spki_sha256[..index].contains(pin),
+                    "a certificate pin repeats",
+                )?;
+            }
+            encrypt_source(from)
+        }
+        EncryptRecipient::Certificate {
+            from,
+            intermediates_from,
+            anchors,
+            subject,
+            key_usage,
+            eku,
+        } => {
+            encrypt_source(from)?;
+            intermediates_from.as_ref().map_or(Ok(()), encrypt_source)?;
+            require(
+                !anchors.is_empty() && anchors.len() <= MAX_ANCHORS,
+                "a certificate recipient lists between 1 and 8 anchors",
+            )?;
+            for (index, anchor) in anchors.iter().enumerate() {
+                pem(anchor)?;
+                require(!anchors[..index].contains(anchor), "an anchor repeats")?;
+            }
+            require(
+                !subject.is_empty() && subject.len() <= MAX_SUBJECT_ATTRIBUTES,
+                "a certificate recipient names between 1 and 8 subject attributes",
+            )?;
+            for (oid, value) in subject {
+                require(
+                    is_dotted_oid(oid),
+                    "a subject attribute is not a dotted object identifier",
+                )?;
+                require(
+                    !value.is_empty()
+                        && value.len() <= MAX_NAME_BYTES
+                        && !has_control_character(value),
+                    "a subject attribute value is empty or has control characters",
+                )?;
+            }
+            require(
+                !key_usage.is_empty(),
+                "a certificate recipient names at least one key usage",
+            )?;
+            for (index, bit) in key_usage.iter().enumerate() {
+                require(!key_usage[..index].contains(bit), "a key usage repeats")?;
+            }
+            require(
+                eku.len() <= MAX_EKU,
+                "a certificate recipient names too many extended key usages",
+            )?;
+            for (index, oid) in eku.iter().enumerate() {
+                require(
+                    is_dotted_oid(oid),
+                    "an extended key usage is not a dotted object identifier",
+                )?;
+                require(!eku[..index].contains(oid), "an extended key usage repeats")?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn encrypt_source(source: &EncryptSource) -> Result<(), FormatError> {
+    match source {
+        EncryptSource::JsonField(pointer) => json_pointer(pointer),
+    }
+}
+
+/// The pointer an `encrypt` target writes into the JSON body, if it writes into one.
+fn target_pointer(target: &EncryptTarget) -> Option<&str> {
+    match target {
+        EncryptTarget::JsonField(pointer) => Some(pointer.as_str()),
+        EncryptTarget::FormField(_) => None,
+    }
+}
+
+fn source_pointer(source: &EncryptSource) -> &str {
+    match source {
+        EncryptSource::JsonField(pointer) => pointer.as_str(),
+    }
+}
+
+fn encrypt_target(target: &EncryptTarget) -> Result<(), FormatError> {
+    match target {
+        EncryptTarget::JsonField(pointer) => json_pointer(pointer),
+        // The key the plaintext is encrypted to comes from the body, so the body is
+        // JSON: a form field cannot hold the ciphertext.
+        EncryptTarget::FormField(_) => {
+            refuse("an encryption writes into a JSON body, so its target is a json_field")
+        }
+    }
 }
 
 /// A presigned URL is used without seal, so its rule says which methods it may be for
@@ -548,6 +702,9 @@ fn injection_fits_destination(rule: &Rule) -> Result<(), FormatError> {
                     *scheme == Scheme::Https,
                     "client certificates need scheme https",
                 )?;
+            }
+            if matches!(inject, Inject::Encrypt { .. }) {
+                require(*scheme == Scheme::Https, "encryption needs scheme https")?;
             }
             if matches!(inject, Inject::JwtAssertion { .. }) {
                 // The JWT may go only to this exact endpoint.
@@ -683,7 +840,7 @@ fn parameter_name(name: &str) -> Result<(), FormatError> {
 }
 
 /// A non-empty RFC 6901 pointer, so that it never means the whole document.
-fn json_pointer(pointer: &str) -> Result<(), FormatError> {
+pub(super) fn json_pointer(pointer: &str) -> Result<(), FormatError> {
     require(
         pointer.starts_with('/') && pointer.len() <= MAX_NAME_BYTES,
         "JSON pointer must start with /",

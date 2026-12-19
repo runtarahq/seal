@@ -280,6 +280,8 @@ impl Service {
             exit_status: None,
             exit_signal: None,
             to: None,
+            encrypt_scheme: None,
+            key_id: None,
         };
         self.audit
             .record(&record)

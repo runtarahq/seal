@@ -497,6 +497,552 @@
       }
     },
     {
+      "name": "a plaintext template that would read its own ciphertext",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{}|{body:/encrypted}",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "an encryption over plain http",
+      "policy": {
+        "rules": [
+          {
+            "allow_plain_http": true,
+            "destination": {
+              "host": "api.example.com",
+              "scheme": "http"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{}",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a plaintext template with no secret",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "plain text",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a plaintext template with the secret twice",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{} and {}",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a plaintext template with a caller value and no secret",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{body:/a}",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a plaintext template with an unmatched {",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{} {",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a plaintext template with an unmatched }",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{} }",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a plaintext template with {{}}",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{} {{}}",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a plaintext template reading a header",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{} {header:x}",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a plaintext template with a literal",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{} {literal}",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a plaintext template with an empty pointer",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{body:} {}",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a plaintext template with a relative pointer",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{body:a} {}",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a plaintext template with a control character in a pointer",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{body:/\u0001} {}",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a plaintext template reading more caller values than allowed",
+      "policy": {
+        "rules": [
+          {
+            "destination": {
+              "host": "api.example.com",
+              "path": "/v2/token",
+              "scheme": "https"
+            },
+            "inject": {
+              "encrypt": {
+                "into": {
+                  "json_field": "/encrypted"
+                },
+                "plaintext": "{body:/a}{body:/b}{body:/c}{body:/d}{body:/e} {}",
+                "recipient": {
+                  "certificate": {
+                    "anchors": [
+                      "-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"
+                    ],
+                    "from": {
+                      "json_field": "/recipient"
+                    },
+                    "key_usage": [
+                      "keyEncipherment"
+                    ],
+                    "subject": {
+                      "2.5.4.97": "VATXX-0000000000"
+                    }
+                  }
+                },
+                "scheme": "rsa_oaep_sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
       "name": "nested response policy",
       "policy": {
         "rules": [
@@ -556,6 +1102,22 @@
     {
       "canonical": "{\"rules\":[{\"destination\":{\"scheme\":\"https\",\"host\":\"s3.eu-west-1.amazonaws.com\"},\"inject\":{\"aws_sigv4\":{\"region\":\"eu-west-1\",\"service\":\"s3\",\"access_key_id\":{\"field\":\"access_key_id\"},\"session_token\":{\"field\":\"session_token\"},\"payload\":[\"computed\",\"caller_hash\"]}},\"plain\":[\"access_key_id\"]}]}",
       "name": "AWS with a sealed session token"
+    },
+    {
+      "canonical": "{\"rules\":[{\"destination\":{\"scheme\":\"https\",\"host\":\"api.example.com\",\"path\":\"/v2/auth/token\"},\"inject\":{\"encrypt\":{\"plaintext\":\"{}|{body:/timestampMs}\",\"scheme\":\"rsa_oaep_sha256\",\"recipient\":{\"certificate\":{\"from\":{\"json_field\":\"/recipient\"},\"anchors\":[\"-----BEGIN CERTIFICATE-----\\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\\nPm7Yr1ynw6ZH9nM=\\n-----END CERTIFICATE-----\\n\"],\"subject\":{\"2.5.4.97\":\"VATXX-0000000000\"},\"key_usage\":[\"keyEncipherment\"]}},\"into\":{\"json_field\":\"/encrypted\"},\"key_id_into\":{\"target\":{\"json_field\":\"/publicKeyId\"},\"encoding\":\"spki_sha256_base64\"}}}}]}",
+      "name": "encrypted to a certificate the caller sends"
+    },
+    {
+      "canonical": "{\"rules\":[{\"destination\":{\"scheme\":\"https\",\"host\":\"api.example.com\",\"path\":\"/v2/auth/token\"},\"inject\":{\"encrypt\":{\"plaintext\":\"token={} (v1)\",\"scheme\":\"rsa_oaep_sha256\",\"recipient\":{\"certificate\":{\"from\":{\"json_field\":\"/recipient\"},\"anchors\":[\"-----BEGIN CERTIFICATE-----\\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\\nPm7Yr1ynw6ZH9nM=\\n-----END CERTIFICATE-----\\n\"],\"subject\":{\"2.5.4.97\":\"VATXX-0000000000\"},\"key_usage\":[\"keyEncipherment\"]}},\"into\":{\"json_field\":\"/encrypted\"}}}}]}",
+      "name": "an encrypted plaintext with text around the secret"
+    },
+    {
+      "canonical": "{\"rules\":[{\"destination\":{\"scheme\":\"https\",\"host\":\"api.example.com\",\"path\":\"/v2/auth/token\"},\"inject\":{\"encrypt\":{\"plaintext\":\"{}|{body:/a}|{body:/b}|{body:/c}|{body:/d}\",\"scheme\":\"rsa_oaep_sha256\",\"recipient\":{\"certificate\":{\"from\":{\"json_field\":\"/recipient\"},\"anchors\":[\"-----BEGIN CERTIFICATE-----\\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\\nPm7Yr1ynw6ZH9nM=\\n-----END CERTIFICATE-----\\n\"],\"subject\":{\"2.5.4.97\":\"VATXX-0000000000\"},\"key_usage\":[\"keyEncipherment\"]}},\"into\":{\"json_field\":\"/encrypted\"}}}}]}",
+      "name": "an encrypted plaintext reading the most caller values"
+    },
+    {
+      "canonical": "{\"rules\":[{\"destination\":{\"scheme\":\"https\",\"host\":\"api.example.com\",\"path\":\"/v2/payments\"},\"inject\":{\"encrypt\":{\"plaintext\":\"{}\",\"scheme\":\"rsa_oaep_sha256\",\"recipient\":{\"pinned\":{\"spki_sha256\":[\"sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\"],\"from\":{\"json_field\":\"/publicKey\"}}},\"into\":{\"json_field\":\"/encrypted\"}}}}]}",
+      "name": "encrypted to a pinned key"
     },
     {
       "canonical": "{\"rules\":[{\"destination\":{\"scheme\":\"https\",\"host\":\"account.table.core.windows.net\"},\"inject\":{\"azure_shared_key\":{\"account\":{\"literal\":\"account\"},\"service\":\"table\"}}}]}",

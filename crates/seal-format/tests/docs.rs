@@ -46,6 +46,22 @@ const OPTIONS: &[&str] = &[
     "pointer",
     "client_cert",
     "cert",
+    "encrypt",
+    "plaintext",
+    "recipient",
+    "certificate",
+    "pinned",
+    "spki_sha256",
+    "from",
+    "intermediates_from",
+    "anchors",
+    "subject",
+    "key_usage",
+    "eku",
+    "into",
+    "key_id_into",
+    "target",
+    "encoding",
     "chain",
     "server_name",
     "aws_sigv4",
@@ -131,6 +147,8 @@ fn collect_keys(value: &Value, keys: &mut BTreeSet<String>) {
                     || key == "extra"
                     || key == "require_form"
                     || key == "outputs"
+                    // Attributes are named by object identifier, which the author picks.
+                    || key == "subject"
                 {
                     for grandchild in child.as_object().unwrap().values() {
                         collect_keys(grandchild, keys);
@@ -203,6 +221,14 @@ fn every_enumerated_value_is_documented() {
         "sha1",
         "sha256",
         "sha512",
+        "rsa_oaep_sha256",
+        "spki_sha256_base64",
+        "cert_sha256_base64",
+        "digitalSignature",
+        "nonRepudiation",
+        "keyEncipherment",
+        "dataEncipherment",
+        "keyAgreement",
     ] {
         assert!(document.contains(value), "{value}");
     }

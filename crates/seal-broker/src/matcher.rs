@@ -332,6 +332,7 @@ fn parts_of(inject: &Inject) -> Vec<&Part> {
         | Inject::FormField { .. }
         | Inject::JsonField { .. }
         | Inject::JwtAssertion { .. }
+        | Inject::Encrypt { .. }
         | Inject::PgPassword { .. }
         | Inject::SshKey {}
         | Inject::SshPassword {}
@@ -470,6 +471,15 @@ enum Placement {
     Unique(&'static str),
 }
 
+/// Whether any matched rule encrypts a plaintext, and so needs the body before the
+/// head is built.
+#[must_use]
+pub fn encrypts(plan: &Plan) -> bool {
+    plan.injections
+        .iter()
+        .any(|injection| matches!(injection.inject, Inject::Encrypt { .. }))
+}
+
 fn placements_of(inject: &Inject) -> Vec<Placement> {
     match inject {
         Inject::Header { name, .. } => vec![Placement::Header(name.to_ascii_lowercase())],
@@ -478,6 +488,15 @@ fn placements_of(inject: &Inject) -> Vec<Placement> {
         Inject::Path { .. } => vec![Placement::Unique("path")],
         Inject::FormField { name } => vec![Placement::Form(name.clone())],
         Inject::JsonField { pointer } => vec![Placement::Json(pointer.clone())],
+        Inject::Encrypt {
+            into, key_id_into, ..
+        } => {
+            let mut placements = vec![Placement::Json(target_pointer(into))];
+            if let Some(key_id) = key_id_into {
+                placements.push(Placement::Json(target_pointer(&key_id.target)));
+            }
+            placements
+        }
         Inject::JwtAssertion { form_field, .. } => vec![
             Placement::Form(form_field.clone()),
             Placement::Form("client_assertion_type".to_owned()),
@@ -498,6 +517,15 @@ fn placements_of(inject: &Inject) -> Vec<Placement> {
         Inject::SshKey {} | Inject::SshPassword {} => vec![Placement::Unique("SSH login")],
         Inject::FtpPassword {} => vec![Placement::Unique("FTP login")],
         Inject::Companion { .. } => Vec::new(),
+    }
+}
+
+/// The pointer an `encrypt` target writes to. Validation has already refused a form
+/// field, so a rule that reaches here writes into the JSON body.
+fn target_pointer(target: &seal_format::policy::EncryptTarget) -> String {
+    match target {
+        seal_format::policy::EncryptTarget::JsonField(pointer) => pointer.clone(),
+        seal_format::policy::EncryptTarget::FormField(name) => name.clone(),
     }
 }
 

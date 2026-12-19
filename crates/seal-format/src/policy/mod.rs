@@ -5,12 +5,17 @@
 //! existing secret goes. `docs/policy.md` describes the schema.
 
 pub mod builder;
+mod encrypt;
 mod ftps;
 mod ssh;
 #[cfg(test)]
 mod tests;
 mod validate;
 
+pub use encrypt::{
+    MAX_ANCHORS, MAX_BODY_VALUES, MAX_CERTIFICATE_BYTES, MAX_EKU, MAX_INTERMEDIATES,
+    MAX_SUBJECT_ATTRIBUTES, Piece as EncryptPiece, Template as EncryptTemplate,
+};
 pub use ftps::{FtpsTls, SpkiPin};
 pub use ssh::SshHostKey;
 
@@ -987,6 +992,23 @@ pub enum Inject {
     /// As the password of an FTP login. The server receives the password itself, so it
     /// goes only over TLS, to a server whose certificate the destination verifies.
     FtpPassword {},
+    /// Encrypts a plaintext built from this secret and values the caller sends, and puts
+    /// the ciphertext in the request's body. The key is one the policy vouches for, so
+    /// the caller can neither choose it nor read what it encrypts.
+    Encrypt {
+        /// The plaintext: `{}` once for the secret, and `{body:<pointer>}` for a scalar
+        /// the caller sends in its JSON body.
+        plaintext: String,
+        /// The encryption scheme.
+        scheme: EncryptScheme,
+        /// The key the plaintext is encrypted to.
+        recipient: EncryptRecipient,
+        /// Where the ciphertext goes.
+        into: EncryptTarget,
+        /// Where a fingerprint of the key goes, and how it is written.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_id_into: Option<EncryptKeyId>,
+    },
     /// Not used directly: another field's rule uses this value at this
     /// destination, and it may go nowhere else.
     Companion {
@@ -999,6 +1021,102 @@ pub enum Inject {
 
 /// The longest a presigned URL may last: seven days, which is S3's own limit.
 pub const MAX_PRESIGN_EXPIRY_S: u32 = 7 * 24 * 3600;
+
+/// How a plaintext is encrypted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncryptScheme {
+    /// RSAES-OAEP with SHA-256 for both the hash and MGF1, and an empty label.
+    RsaOaepSha256,
+}
+
+/// The key a plaintext is encrypted to. The policy vouches for it; a caller never
+/// chooses it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum EncryptRecipient {
+    /// A key whose DER `SubjectPublicKeyInfo` hashes to one of these pins.
+    Pinned {
+        /// The pins that are accepted, one to eight.
+        spki_sha256: Vec<SpkiPin>,
+        /// Where the caller sends the key: its SPKI, or a certificate to take it from.
+        from: EncryptSource,
+    },
+    /// A certificate the caller sends, which must chain to one of the anchors and carry
+    /// the subject attributes and key usage the policy names.
+    Certificate {
+        /// Where the caller sends the end-entity certificate.
+        from: EncryptSource,
+        /// Where the caller sends intermediate certificates, as a JSON array.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intermediates_from: Option<EncryptSource>,
+        /// The certificates to chain to, one to eight, in PEM.
+        anchors: Vec<String>,
+        /// Subject attributes the certificate must carry, by dotted OID.
+        subject: BTreeMap<String, String>,
+        /// The key usage bits the certificate must have: all of them.
+        key_usage: Vec<KeyUsageBit>,
+        /// Extended key usages, by dotted OID, at least one of which the certificate
+        /// must carry. None named: not checked.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        eku: Vec<String>,
+    },
+}
+
+/// Where the caller sends the key material: a scalar in its JSON body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum EncryptSource {
+    /// A string at an RFC 6901 pointer in the caller's JSON body: a certificate, or a
+    /// public key, in PEM or base64 DER.
+    JsonField(String),
+}
+
+/// Where an injection writes a value in the request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum EncryptTarget {
+    /// At an RFC 6901 pointer in the caller's JSON body, where nothing may already be.
+    JsonField(String),
+    /// In a field of a form-encoded body, which nothing may already have set.
+    FormField(String),
+}
+
+/// A key id written into the request, and how it is written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptKeyId {
+    /// Where the base64 fingerprint goes.
+    pub target: EncryptTarget,
+    /// What the fingerprint is over.
+    pub encoding: KeyIdEncoding,
+}
+
+/// What a key id is the SHA-256 of, in padded standard base64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyIdEncoding {
+    /// The key's DER `SubjectPublicKeyInfo`.
+    SpkiSha256Base64,
+    /// The whole DER certificate the key came from.
+    CertSha256Base64,
+}
+
+/// A bit of the X.509 `keyUsage` extension, named as the standard names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyUsageBit {
+    /// `digitalSignature`
+    DigitalSignature,
+    /// `nonRepudiation`
+    NonRepudiation,
+    /// `keyEncipherment`
+    KeyEncipherment,
+    /// `dataEncipherment`
+    DataEncipherment,
+    /// `keyAgreement`
+    KeyAgreement,
+}
 
 /// The methods a URL can be presigned for.
 pub const PRESIGN_METHODS: &[Method] = &[Method::Get, Method::Head, Method::Put, Method::Delete];
