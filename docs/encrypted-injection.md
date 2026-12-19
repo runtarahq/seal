@@ -16,8 +16,14 @@
 > - Extended key usage is optional and checked in-tree, not through webpki's TLS
 >   validators, because a certificate's EKU list has nothing to do with TLS.
 >
-> Deferred: `rsa_oaep_sha1`, `rsa_pkcs1v15`, `sealed_box`, `jwe`, the `sealed` and
-> `fetch` recipients, `{header:…}` values, and `into: {header}`.
+> Deferred: `rsa_oaep_sha1`, `rsa_pkcs1v15`, `sealed_box`, `jwe`, the `sealed` recipient,
+> `{header:…}` values, `into: {header}`, and a flag that removes the template's source
+> values from the body for a provider that refuses unknown fields. `fetch` is not deferred
+> but rejected, below.
+>
+> Two limits are accepted and recorded in the threat model: a caller can still bound a
+> secret's length by growing its own value until the plaintext no longer fits, and an
+> intermediate's extended key usage is not checked.
 
 # Brief: encrypted injection
 

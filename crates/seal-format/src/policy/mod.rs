@@ -1030,6 +1030,16 @@ pub enum EncryptScheme {
     RsaOaepSha256,
 }
 
+impl EncryptScheme {
+    /// The name a policy writes, and an audit record repeats.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RsaOaepSha256 => "rsa_oaep_sha256",
+        }
+    }
+}
+
 /// The key a plaintext is encrypted to. The policy vouches for it; a caller never
 /// chooses it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

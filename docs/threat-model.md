@@ -125,8 +125,16 @@ Known risks the design accepts. Each needs to stay true and documented as seal i
   the secret inside the plaintext, which it already knows.
 - **A caller value inside the plaintext is bounded.** Each is a scalar of at most 256
   bytes, at most four of them, and the whole plaintext is at most 256 bytes: a key n bytes
-  long encrypts n − 2·32 − 2 of them. One message is returned however the plaintext came to
-  be too long, so the secret's own length is not told.
+  long encrypts n − 2·32 − 2 of them. What the caller controls is refused before the secret
+  is opened, and one message is returned however the plaintext came to be too long. That
+  message still tells a caller *whether* the secret fits, so one that grows its own value
+  until the refusal appears can bound the secret's length by the difference. Padding the
+  plaintext to the key's size would close it, and would break every provider that reads an
+  exact plaintext, so it is accepted: the caller learns a length, never a byte.
+- **An intermediate's extended key usage is not checked.** The policy's `eku` list is held
+  to the provider's end-entity certificate. A certificate authority's own EKU constrains
+  what it may sign, and is not enforced here: the anchors are fixed in the policy, so the
+  chain is already bounded to certificates those anchors issued.
 - **A provider that echoes the ciphertext tells the caller nothing.** The ciphertext is
   not the secret and is not searched for in responses; the secret itself is, as for every
   injection, so an echo of the plaintext is still caught if the provider has it.

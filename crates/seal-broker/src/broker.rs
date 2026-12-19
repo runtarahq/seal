@@ -1217,8 +1217,9 @@ impl Broker {
                 .first()
                 .and_then(|part| part.key_id.as_ref())
                 .map(|key_id| key_id.to_string());
+            let scheme = parts.first().map(|part| part.scheme);
             audit.update(|record| {
-                record.encrypt_scheme = Some("rsa_oaep_sha256");
+                record.encrypt_scheme = scheme;
                 record.key_id = key_id;
             });
         }

@@ -14,8 +14,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use seal_format::policy::Inject;
 use seal_format::policy::{
-    EncryptKeyId, EncryptPiece, EncryptRecipient, EncryptSource, EncryptTarget, EncryptTemplate,
-    KeyIdEncoding,
+    EncryptKeyId, EncryptPiece, EncryptRecipient, EncryptScheme, EncryptSource, EncryptTarget,
+    EncryptTemplate, KeyIdEncoding,
 };
 use seal_format::{FieldName, Secret};
 use zeroize::Zeroizing;
@@ -30,6 +30,7 @@ pub(crate) const MAX_CALLER_VALUE_BYTES: usize = 256;
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     pub(crate) template: EncryptTemplate,
+    pub(crate) scheme: EncryptScheme,
     pub(crate) recipient: EncryptRecipient,
     pub(crate) into: EncryptTarget,
     pub(crate) key_id_into: Option<EncryptKeyId>,
@@ -37,6 +38,8 @@ pub(crate) struct Plan {
 
 /// What an `encrypt` rule writes into the request, built before the secret is dropped.
 pub struct Encrypted {
+    /// The name of the scheme it was encrypted with, for the audit record.
+    pub(crate) scheme: &'static str,
     // A ciphertext is public, but it is kept in a wiped buffer anyway.
     /// The ciphertext, in padded standard base64.
     pub(crate) ciphertext: Zeroizing<String>,
@@ -55,16 +58,17 @@ impl Plan {
     pub(crate) fn of(inject: &Inject) -> Option<Self> {
         let Inject::Encrypt {
             plaintext,
+            scheme,
             recipient,
             into,
             key_id_into,
-            ..
         } = inject
         else {
             return None;
         };
         Some(Self {
             template: EncryptTemplate::parse(plaintext).ok()?,
+            scheme: *scheme,
             recipient: recipient.clone(),
             into: into.clone(),
             key_id_into: key_id_into.clone(),
@@ -176,6 +180,27 @@ impl Plan {
         })?;
         let longest = public.max_plaintext_size(&OAEP_SHA256_MGF1SHA256);
 
+        // What the caller controls is refused before the secret is opened, so its own
+        // over-length values cost nothing and say nothing about the secret.
+        let carried = self
+            .template
+            .pieces()
+            .iter()
+            .map(|piece| match piece {
+                EncryptPiece::Text(text) => text.len(),
+                // One byte is the shortest a secret can be.
+                EncryptPiece::Secret => 1,
+                EncryptPiece::Body(_) => 0,
+            })
+            .sum::<usize>()
+            + values.iter().map(|value| value.len()).sum::<usize>();
+        if carried > longest {
+            return Err(bad_request(
+                "the plaintext is longer than the key can encrypt",
+                field,
+            ));
+        }
+
         let ciphertext = secret.expose(|bytes| {
             let mut plaintext = Zeroizing::new(Vec::with_capacity(
                 bytes.len() + values.iter().map(|value| value.len()).sum::<usize>() + 64,
@@ -193,8 +218,11 @@ impl Plan {
                 }
             }
             if plaintext.len() > longest {
-                // One message for every way the plaintext can be too long, so that a
-                // caller cannot tell the secret's length from the error.
+                // The same message whatever made it too long, so the error says only
+                // that it is. A caller that grows its own value until this appears can
+                // still bound the secret's length by the difference: see the threat
+                // model, where that is accepted. Padding would close it and break every
+                // provider that reads an exact plaintext.
                 return Err(bad_request(
                     "the plaintext is longer than the key can encrypt",
                     field,
@@ -232,6 +260,7 @@ impl Plan {
         };
 
         Ok(Encrypted {
+            scheme: self.scheme.as_str(),
             ciphertext,
             key_id,
             into: pointer_of_target(&self.into, field)?.to_owned(),

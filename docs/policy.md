@@ -477,8 +477,9 @@ at least one of them. A `pinned` recipient sends a key instead, whose DER `Subje
 must hash to one of `spki_sha256`, written as [a pin is](#ftps) for FTPS. Both are checked before
 the secret is opened, and the certificate or key is removed from the body.
 
-`into` is where the ciphertext goes: `json_field` or `form_field`, nothing may already be there,
-and with a JSON body every other byte is kept as the caller wrote it. `key_id_into` also writes
+`into` is where the ciphertext goes: a `json_field` pointer, where nothing may already be,
+and every other byte of the body is kept as the caller wrote it. It is JSON only, because the
+key material is read from that body. `key_id_into` also writes
 a fingerprint of the key, as `spki_sha256_base64` (the SHA-256 of the DER `SubjectPublicKeyInfo`)
 or `cert_sha256_base64` (of the whole DER certificate), in padded standard base64.
 
@@ -531,7 +532,7 @@ For a key that never changes, pin it instead:
 | `recipient.certificate.anchors` | One to eight certificates, in PEM, one of which must sign the chain. Validation checks only that each is PEM; the certificate is parsed when a request uses it, as with the Postgres and FTPS CAs |
 | `recipient.certificate.subject` | Attributes the subject must carry, each named by its dotted OID, with the exact value |
 | `recipient.certificate.key_usage` | One or more of `digitalSignature`, `nonRepudiation`, `keyEncipherment`, `dataEncipherment` and `keyAgreement`, all of which must be set |
-| `recipient.certificate.eku` | Optional dotted OIDs, at least one of which the certificate must carry |
+| `recipient.certificate.eku` | Optional dotted OIDs, at least one of which the end-entity certificate must carry. An intermediate's own EKU is not checked: the anchors are fixed in the policy, which bounds the chain |
 | `recipient.pinned` | The key comes from the caller, and must hash to one of `spki_sha256` |
 | `recipient.pinned.from` | The pointer that holds the key: its DER `SubjectPublicKeyInfo`, or a certificate to take it from, in PEM or base64 DER |
 | `recipient.pinned.spki_sha256` | One to eight pins |
