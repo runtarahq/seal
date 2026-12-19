@@ -37,27 +37,27 @@ writes the ciphertext into the request.
 
 | Provider | What is encrypted | Scheme | Where the recipient key comes from |
 |---|---|---|---|
-| KSeF, Poland's national e-invoicing system (API 2.0) | `"{ksefToken}\|{timestampMs}"`; the timestamp comes from the `/auth/challenge` response | RSAES-OAEP, SHA-256 and MGF1-SHA-256 | An X.509 certificate from `GET /v2/security/public-key-certificates`, issued by `Certum SMIME RSA CA` to `organizationIdentifier=VATXX-0000000000` (Ministerstwo Finansów). The ministry rotates it, in an emergency too |
+| An e-invoicing API (the first user) | `"{token}\|{timestampMs}"`; the timestamp comes from a challenge response | RSAES-OAEP, SHA-256 and MGF1-SHA-256 | An X.509 certificate the provider publishes for token encryption, issued by a commercial CA to an organization identifier, which the provider rotates |
 | GitHub Actions secrets (from memory; check) | The secret's value | libsodium sealed box (X25519, XSalsa20-Poly1305) | A raw key per repository, from `GET …/actions/secrets/public-key` (an authenticated request) |
 | WeChat Pay v3 (from memory; check) | Sensitive fields | RSA-OAEP, SHA-1 | The platform certificate |
 | Visa and Mastercard field-level encryption (from memory; check) | Payload fields | JWE (`RSA-OAEP-256`, `A256GCM`) | A certificate or pinned key from the network |
 | Older login APIs | A password | RSA PKCS#1 v1.5 | A key the server hands out first |
 
-KSeF is the first user and sets the order of work. The other rows show why this should be
-one general injection rather than something shaped around KSeF.
+The e-invoicing API is the first user and sets the order of work. The other rows show why
+this should be one general injection rather than something shaped around one provider.
 
 ## The injection
 
 ```json
 { "rules": [{
-  "destination": { "scheme": "https", "host": "api.ksef.mf.gov.pl", "path": "/v2/auth/ksef-token" },
+  "destination": { "scheme": "https", "host": "api.example.com", "path": "/v2/auth/token" },
   "inject": { "encrypt": {
     "plaintext": "{}|{body:/timestampMs}",
     "scheme": "rsa_oaep_sha256",
     "recipient": { "certificate": {
       "from": { "json_field": "/recipientCertificate" },
-      "anchors": ["-----BEGIN CERTIFICATE-----…Certum SMIME RSA CA…"],
-      "subject": { "organizationIdentifier": "VATXX-0000000000" }
+      "anchors": ["-----BEGIN CERTIFICATE-----…the provider's CA…"],
+      "subject": { "2.5.4.97": "VATXX-0000000000" }
     } },
     "into": { "json_field": "/encryptedToken" },
     "key_id_into": { "json_field": "/publicKeyId" }
@@ -91,7 +91,7 @@ ciphertext, and the ciphertext goes only to the destination.
 
 | Value | Construction | Notes |
 |---|---|---|
-| `rsa_oaep_sha256` | RSAES-OAEP, SHA-256 hash and MGF1-SHA-256, empty label | KSeF. With `aws-lc-rs`'s OAEP public encrypting key. Plaintext at most k − 66 bytes (190 for 2048-bit keys) |
+| `rsa_oaep_sha256` | RSAES-OAEP, SHA-256 hash and MGF1-SHA-256, empty label | The first user. With `aws-lc-rs`'s OAEP public encrypting key. Plaintext at most k − 66 bytes (190 for 2048-bit keys) |
 | `rsa_oaep_sha1` | RSAES-OAEP, SHA-1 and MGF1-SHA-1 | For providers that still ask for it |
 | `rsa_pkcs1v15` | RSAES-PKCS1-v1_5 | Legacy logins. Check that `aws-lc-rs` exposes it. Encryption uses only the public key, so the `rsa` crate's timing advisory (RUSTSEC-2023-0071, private-key operations) does not apply either way |
 | `sealed_box` | libsodium `crypto_box_seal` | GitHub. Needs an X25519 and XSalsa20-Poly1305 implementation; add it to [`dependencies.md`](dependencies.md) |
@@ -115,8 +115,8 @@ them: each is a separate review.
 - `header` (name and format).
 
 `key_id_into` is optional. It writes the identifier of the key seal actually used, so the
-provider can tell which of its keys to decrypt with. For KSeF this is `publicKeyId`, the
-base64 SHA-256 of the SubjectPublicKeyInfo. Its encoding is one of `spki_sha256_base64`,
+provider can tell which of its keys to decrypt with: a public key id, the base64 SHA-256
+of the SubjectPublicKeyInfo, or of the whole certificate. Its encoding is one of `spki_sha256_base64`,
 `cert_sha256_base64` or `provider` (an id that came with the key, in `sealed` mode).
 
 seal writes this field itself. A caller's value already at that location refuses the request.
@@ -170,12 +170,13 @@ Points to settle:
   trust, and a provider revoking its own key would also stop accepting it.
 - The library for path validation. `rustls-webpki` validates end-entity certificates
   against anchors, but it is built around server and client authentication and their
-  extended key usages. The KSeF certificates are S/MIME, so a custom extended key usage or
-  a small dedicated validator is needed. Decide this in review; it is the one new piece of
-  certificate code.
+  extended key usages. A provider's certificates may be S/MIME, whose purpose is not one
+  of TLS's, so a small validator of our own, or an extension read in tree, is needed. This
+  landed as the latter: the chain is webpki's, and `keyUsage` and `extKeyUsage` are read
+  from the DER in `seal-broker`.
 
-This is what KSeF needs. Rotation needs no reseal: the ministry's next certificate comes
-from the same CA to the same subject. seal makes no request of its own.
+Rotation needs no reseal: a provider's next certificate comes from the same CA to the same
+subject. seal makes no request of its own.
 
 ### `sealed`
 
@@ -203,7 +204,7 @@ with a key only seal holds. The recipient rule then names that rule. This is a f
 change. It must be made by addition (envelope `v: 2` and the policy schema change only by
 addition), and it needs its own review.
 
-Until then, `sealed` is not offered. KSeF does not need it.
+Until then, `sealed` is not offered. The first user does not need it.
 
 ### Rejected: seal fetching the key
 
@@ -216,8 +217,8 @@ invalidation, and for GitHub a second credential to authenticate the fetch.
 
 - The caller sends a request with the inputs to the plaintext and, in `certificate` mode,
   the certificate. It never sees the plaintext or the ciphertext. Response sealing then
-  covers what comes back: KSeF's authentication token, and the access and refresh tokens
-  that follow.
+  covers what comes back: the provider's authentication token, and the access and refresh
+  tokens that follow.
 - The provider receives the ciphertext and the key id.
 - The audit log records the rule, the scheme, the key id used and the certificate's
   fingerprint. It records nothing of the plaintext or the ciphertext.
@@ -251,8 +252,8 @@ Add these to [`threat-model.md`](threat-model.md):
 - Certificate derivation — subject attributes, key usage, extended key usage and the
   `SubjectPublicKeyInfo` to key id mapping — gets vectors once the encoding of a key id is
   settled (gate G2).
-- KSeF with recorded TEST certificates (both are public), in tests only: never in
-  `vectors/` and never in published documentation. Chain and subject accepted; the
+- Recorded provider TEST certificates (public), in tests only: never in `vectors/` and
+  never in published documentation. Chain and subject accepted; the
   wrong subject, an expired certificate, a self-signed certificate and a foreign anchor are
   each refused.
 - Template refusals: a missing pointer, a non-scalar value, a value over the length limit,
@@ -279,5 +280,5 @@ Add these to [`threat-model.md`](threat-model.md):
 runtara's declared connections (`runtara-dsl` `declared_connection.rs`) will gain a
 multi-step token flow: challenge, encrypted login, poll, redeem, refresh. In that flow,
 the secret's policy carries this rule, and its `seal_response` chain carries the
-authentication, access and refresh tokens. That work is planned separately: see the KSeF
-plan in runtara-integrations, `docs/ksef/PLAN.md` on branch `ksef`.
+authentication, access and refresh tokens. That work is planned separately, in
+`runtara-integrations`.

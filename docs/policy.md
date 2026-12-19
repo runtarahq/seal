@@ -493,7 +493,7 @@ The rule's destination must be `https`.
     "recipient": { "certificate": {
       "from": { "json_field": "/_recipientCertificate" },
       "intermediates_from": { "json_field": "/_certificateChain" },
-      "anchors": ["-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ...\n-----END CERTIFICATE-----\n"],
+      "anchors": ["-----BEGIN CERTIFICATE-----\nMIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL\nBQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY\nWC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb\nMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw\nMDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ\n5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG\nqS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV\n/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV\n4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U\n9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta\nNrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw\nCwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2\nRlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi\nSUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF\n0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK\nYK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn\nno4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg\nPm7Yr1ynw6ZH9nM=\n-----END CERTIFICATE-----\n"],
       "subject": { "2.5.4.97": "VATXX-0000000000" },
       "key_usage": ["keyEncipherment"],
       "eku": ["1.3.6.1.5.5.7.3.4"]
