@@ -21,6 +21,42 @@ fn one_rule(inject: &Value) -> Policy {
     Policy::from_json(value.to_string().as_bytes()).unwrap()
 }
 
+/// Builds the head for one field with this injection, secret and body.
+fn head_for_body(inject: &Value, secret: &[u8], body: &[u8]) -> Result<Outgoing, BrokerError> {
+    let target = Target::parse(URL).unwrap();
+    let policies = BTreeMap::from([(field("secret"), one_rule(inject))]);
+    let plain = BTreeSet::new();
+    let plan = decide(
+        &policies,
+        &RequestHead {
+            endpoint: Endpoint::Http(&target),
+            method: Method::Get,
+            header_names: &[],
+            plain: &plain,
+            presign: false,
+        },
+    )
+    .unwrap();
+    let secrets = BTreeMap::from([(field("secret"), Secret::new(secret))]);
+    let plain = BTreeMap::new();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    build_head(
+        &plan,
+        &target,
+        &headers,
+        &Sources {
+            secrets: &secrets,
+            plain: &plain,
+        },
+        std::time::SystemTime::now(),
+        Some(body),
+    )
+}
+
 /// Builds the head for one field with this injection and secret.
 fn head_for(
     inject: &Value,
@@ -53,6 +89,7 @@ fn head_for(
             plain: &plain,
         },
         std::time::SystemTime::now(),
+        None,
     )
 }
 
@@ -200,6 +237,7 @@ fn parts_come_from_sealed_and_plain_fields() {
             plain: &plain,
         },
         std::time::SystemTime::now(),
+        None,
     )
     .unwrap();
     assert_eq!(head.headers["authorization"], "Basic dXNlcjpodW50ZXIy");
@@ -593,6 +631,419 @@ fn a_json_body_with_the_number_token_as_a_key_is_refused() {
             !mentions_number_token(ordinary),
             "{}",
             String::from_utf8_lossy(ordinary)
+        );
+    }
+}
+
+// Encrypting a plaintext to a key the policy vouches for.
+
+mod encrypt_tests {
+    use aws_lc_rs::rsa::{OAEP_SHA256_MGF1SHA256, OaepPrivateDecryptingKey, PrivateDecryptingKey};
+    use seal_testkit::pki::{
+        self, ExtendedKeyUsagePurpose, KeyKind, KeyUsagePurpose, TestPki, date_time_ymd,
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    /// A body the caller sends: the certificate, and a number the plaintext names.
+    fn caller_body(certificate: &str) -> Vec<u8> {
+        json!({ "recipientCertificate": certificate, "timestampMs": 1_700_000_000_000_i64 })
+            .to_string()
+            .into_bytes()
+    }
+
+    fn encrypt_inject(
+        anchors: &[String],
+        subject: &serde_json::Value,
+        key_usage: &serde_json::Value,
+    ) -> Value {
+        json!({ "encrypt": {
+            "plaintext": "{}|{body:/timestampMs}",
+            "scheme": "rsa_oaep_sha256",
+            "recipient": { "certificate": {
+                "from": { "json_field": "/recipientCertificate" },
+                "anchors": anchors,
+                "subject": subject,
+                "key_usage": key_usage,
+            } },
+            "into": { "json_field": "/encryptedToken" },
+            "key_id_into": {
+                "target": { "json_field": "/publicKeyId" },
+                "encoding": "spki_sha256_base64",
+            },
+        } })
+    }
+
+    /// An encryption certificate the CA signs: RSA, and able to encrypt a key.
+    fn encryption_certificate(ca: &TestPki) -> pki::Issued {
+        ca.certificate(
+            KeyKind::Rsa,
+            pki::parameters(
+                &[(pki::DnType::CommonName, "encryption")],
+                &[KeyUsagePurpose::KeyEncipherment],
+                &[],
+            ),
+        )
+    }
+
+    fn head_with(inject: &Value, secret: &[u8], body: &[u8]) -> Result<Outgoing, BrokerError> {
+        super::head_for_body(inject, secret, body)
+    }
+
+    fn decrypt(key_pkcs8: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+        let key = PrivateDecryptingKey::from_pkcs8(key_pkcs8).unwrap();
+        let key = OaepPrivateDecryptingKey::new(key).unwrap();
+        let mut out = vec![0_u8; 1024];
+        let plaintext = key
+            .decrypt(&OAEP_SHA256_MGF1SHA256, ciphertext, &mut out, None)
+            .unwrap();
+        plaintext.to_vec()
+    }
+
+    #[test]
+    fn the_plaintext_is_the_secret_and_the_caller_value_and_nothing_of_it_is_kept() {
+        let ca = TestPki::new("encryption CA");
+        let issued = encryption_certificate(&ca);
+        let inject = encrypt_inject(
+            std::slice::from_ref(&ca.ca_pem),
+            &json!({ "2.5.4.3": "encryption" }),
+            &json!(["keyEncipherment"]),
+        );
+        let body = caller_body(&issued.cert_pem);
+        let outgoing = head_with(&inject, b"the-secret", &body).unwrap();
+        let written =
+            apply_to_body(outgoing.body.as_ref().unwrap(), &outgoing.headers, &body).unwrap();
+        let document: Value = serde_json::from_slice(&written).unwrap();
+
+        assert_eq!(document["timestampMs"], 1_700_000_000_000_i64);
+        assert!(document.get("recipientCertificate").is_none());
+        let encoded = document["encryptedToken"].as_str().unwrap();
+        let ciphertext = STANDARD.decode(encoded).unwrap();
+        assert_eq!(
+            decrypt(issued.key_pkcs8(), &ciphertext),
+            b"the-secret|1700000000000".to_vec()
+        );
+
+        let expected = {
+            use aws_lc_rs::digest;
+            let hash: [u8; 32] = digest::digest(&digest::SHA256, &issued.spki_der)
+                .as_ref()
+                .try_into()
+                .unwrap();
+            STANDARD.encode(hash)
+        };
+        assert_eq!(document["publicKeyId"], expected.as_str());
+
+        // The secret is searched for in the response; the ciphertext is not kept.
+        assert!(outgoing.injected.iter().any(|seen| **seen == b"the-secret"));
+        assert!(
+            outgoing
+                .injected
+                .iter()
+                .all(|seen| seen.as_slice() != ciphertext.as_slice())
+        );
+    }
+
+    #[test]
+    fn a_chain_the_anchor_signs_is_accepted_when_an_intermediate_comes_with_it() {
+        let ca = TestPki::new("root CA");
+        let intermediate = ca.intermediate("issuing CA");
+        let issued = intermediate.certificate(
+            KeyKind::Rsa,
+            pki::parameters(
+                &[(pki::DnType::CommonName, "encryption")],
+                &[KeyUsagePurpose::KeyEncipherment],
+                &[],
+            ),
+        );
+        let mut inject = encrypt_inject(
+            std::slice::from_ref(&ca.ca_pem),
+            &json!({ "2.5.4.3": "encryption" }),
+            &json!(["keyEncipherment"]),
+        );
+        inject["encrypt"]["recipient"]["certificate"]["intermediates_from"] =
+            json!({ "json_field": "/chain" });
+        let body = json!({
+            "recipientCertificate": issued.cert_pem,
+            "chain": [intermediate.ca_pem],
+            "timestampMs": 1_700_000_000_000_i64,
+        })
+        .to_string()
+        .into_bytes();
+        let outgoing = head_with(&inject, b"the-secret", &body).unwrap();
+        let written =
+            apply_to_body(outgoing.body.as_ref().unwrap(), &outgoing.headers, &body).unwrap();
+        let document: Value = serde_json::from_slice(&written).unwrap();
+        assert!(document.get("chain").is_none());
+        let ciphertext = STANDARD
+            .decode(document["encryptedToken"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            decrypt(issued.key_pkcs8(), &ciphertext),
+            b"the-secret|1700000000000".to_vec()
+        );
+    }
+
+    #[test]
+    fn a_certificate_the_policy_does_not_vouch_for_is_refused_before_the_secret_is_opened() {
+        let ca = TestPki::new("encryption CA");
+        let stranger = TestPki::new("someone else");
+        let issued = encryption_certificate(&stranger);
+        let body = caller_body(&issued.cert_pem);
+
+        // A certificate from another CA, though the right shape.
+        let inject = encrypt_inject(
+            std::slice::from_ref(&ca.ca_pem),
+            &json!({ "2.5.4.3": "encryption" }),
+            &json!(["keyEncipherment"]),
+        );
+        assert_eq!(
+            head_with(&inject, b"the-secret", &body).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+
+        // The right CA, but the wrong subject.
+        let issued = encryption_certificate(&ca);
+        let body = caller_body(&issued.cert_pem);
+        let inject = encrypt_inject(
+            std::slice::from_ref(&ca.ca_pem),
+            &json!({ "2.5.4.3": "another name" }),
+            &json!(["keyEncipherment"]),
+        );
+        assert_eq!(
+            head_with(&inject, b"the-secret", &body).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+
+        // The right subject, but not the key usage the policy names.
+        let inject = encrypt_inject(
+            std::slice::from_ref(&ca.ca_pem),
+            &json!({ "2.5.4.3": "encryption" }),
+            &json!(["dataEncipherment"]),
+        );
+        assert_eq!(
+            head_with(&inject, b"the-secret", &body).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+    }
+
+    #[test]
+    fn a_certificate_that_is_not_valid_now_is_refused() {
+        let ca = TestPki::new("encryption CA");
+        let mut params = pki::parameters(
+            &[(pki::DnType::CommonName, "encryption")],
+            &[KeyUsagePurpose::KeyEncipherment],
+            &[],
+        );
+        params.not_before = date_time_ymd(2020, 1, 1);
+        params.not_after = date_time_ymd(2021, 1, 1);
+        let issued = ca.certificate(KeyKind::Rsa, params);
+        let inject = encrypt_inject(
+            std::slice::from_ref(&ca.ca_pem),
+            &json!({ "2.5.4.3": "encryption" }),
+            &json!(["keyEncipherment"]),
+        );
+        assert_eq!(
+            head_with(&inject, b"the-secret", &caller_body(&issued.cert_pem))
+                .unwrap_err()
+                .code(),
+            ErrorCode::PolicyDenied
+        );
+    }
+
+    #[test]
+    fn an_extended_key_usage_the_policy_names_must_be_on_the_certificate() {
+        let ca = TestPki::new("encryption CA");
+        let issued = ca.certificate(
+            KeyKind::Rsa,
+            pki::parameters(
+                &[(pki::DnType::CommonName, "encryption")],
+                &[KeyUsagePurpose::KeyEncipherment],
+                &[ExtendedKeyUsagePurpose::ClientAuth],
+            ),
+        );
+        let mut inject = encrypt_inject(
+            std::slice::from_ref(&ca.ca_pem),
+            &json!({ "2.5.4.3": "encryption" }),
+            &json!(["keyEncipherment"]),
+        );
+        inject["encrypt"]["recipient"]["certificate"]["eku"] = json!(["1.3.6.1.5.5.7.3.4"]);
+        let body = caller_body(&issued.cert_pem);
+        assert_eq!(
+            head_with(&inject, b"the-secret", &body).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+
+        // The one it carries is accepted.
+        inject["encrypt"]["recipient"]["certificate"]["eku"] = json!(["1.3.6.1.5.5.7.3.2"]);
+        assert!(head_with(&inject, b"the-secret", &body).is_ok());
+    }
+
+    #[test]
+    fn a_pinned_key_must_hash_to_a_pin_the_policy_names() {
+        let ca = TestPki::new("encryption CA");
+        let issued = encryption_certificate(&ca);
+        let pin = seal_format::policy::SpkiPin::of_public_key(&issued.spki_der);
+        let inject = json!({ "encrypt": {
+            "plaintext": "{}",
+            "scheme": "rsa_oaep_sha256",
+            "recipient": { "pinned": {
+                "spki_sha256": [pin.as_str()],
+                "from": { "json_field": "/recipientCertificate" },
+            } },
+            "into": { "json_field": "/encryptedToken" },
+        } });
+        let body = caller_body(&issued.cert_pem);
+        let outgoing = head_with(&inject, b"the-secret", &body).unwrap();
+        let written =
+            apply_to_body(outgoing.body.as_ref().unwrap(), &outgoing.headers, &body).unwrap();
+        let document: Value = serde_json::from_slice(&written).unwrap();
+        let ciphertext = STANDARD
+            .decode(document["encryptedToken"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            decrypt(issued.key_pkcs8(), &ciphertext),
+            b"the-secret".to_vec()
+        );
+
+        let other = TestPki::new("someone else");
+        let other = encryption_certificate(&other);
+        assert_eq!(
+            head_with(&inject, b"the-secret", &caller_body(&other.cert_pem))
+                .unwrap_err()
+                .code(),
+            ErrorCode::PolicyDenied
+        );
+    }
+
+    #[test]
+    fn the_key_id_is_the_certificate_hash_when_the_policy_asks_for_it() {
+        let ca = TestPki::new("encryption CA");
+        let issued = encryption_certificate(&ca);
+        let pin = seal_format::policy::SpkiPin::of_public_key(&issued.spki_der);
+        let inject = json!({ "encrypt": {
+            "plaintext": "{}",
+            "scheme": "rsa_oaep_sha256",
+            "recipient": { "pinned": {
+                "spki_sha256": [pin.as_str()],
+                "from": { "json_field": "/recipientCertificate" },
+            } },
+            "into": { "json_field": "/encryptedToken" },
+            "key_id_into": {
+                "target": { "json_field": "/publicKeyId" },
+                "encoding": "cert_sha256_base64",
+            },
+        } });
+        let body = caller_body(&issued.cert_pem);
+        let outgoing = head_with(&inject, b"the-secret", &body).unwrap();
+        let written =
+            apply_to_body(outgoing.body.as_ref().unwrap(), &outgoing.headers, &body).unwrap();
+        let document: Value = serde_json::from_slice(&written).unwrap();
+
+        let expected = {
+            use aws_lc_rs::digest;
+            let hash: [u8; 32] = digest::digest(&digest::SHA256, issued.cert_der.as_ref())
+                .as_ref()
+                .try_into()
+                .unwrap();
+            STANDARD.encode(hash)
+        };
+        assert_eq!(document["publicKeyId"], expected.as_str());
+        // And not the SPKI's, which is what the other encoding writes.
+        assert_ne!(
+            document["publicKeyId"],
+            pin.as_str().trim_start_matches("sha256//")
+        );
+    }
+
+    #[test]
+    fn a_caller_value_that_is_missing_or_too_long_is_a_bad_request() {
+        let ca = TestPki::new("encryption CA");
+        let issued = encryption_certificate(&ca);
+        let inject = encrypt_inject(
+            std::slice::from_ref(&ca.ca_pem),
+            &json!({ "2.5.4.3": "encryption" }),
+            &json!(["keyEncipherment"]),
+        );
+
+        let missing = json!({ "recipientCertificate": issued.cert_pem })
+            .to_string()
+            .into_bytes();
+        assert_eq!(
+            head_with(&inject, b"the-secret", &missing)
+                .unwrap_err()
+                .code(),
+            ErrorCode::BadRequest
+        );
+
+        let not_a_scalar = json!({
+            "recipientCertificate": issued.cert_pem,
+            "timestampMs": { "value": 1 },
+        })
+        .to_string()
+        .into_bytes();
+        assert_eq!(
+            head_with(&inject, b"the-secret", &not_a_scalar)
+                .unwrap_err()
+                .code(),
+            ErrorCode::BadRequest
+        );
+
+        let too_long = json!({
+            "recipientCertificate": issued.cert_pem,
+            "timestampMs": "1".repeat(257),
+        })
+        .to_string()
+        .into_bytes();
+        assert_eq!(
+            head_with(&inject, b"the-secret", &too_long)
+                .unwrap_err()
+                .code(),
+            ErrorCode::BadRequest
+        );
+    }
+
+    #[test]
+    fn a_plaintext_longer_than_the_key_takes_is_one_error_for_every_cause() {
+        let ca = TestPki::new("encryption CA");
+        let issued = encryption_certificate(&ca);
+        let inject = encrypt_inject(
+            std::slice::from_ref(&ca.ca_pem),
+            &json!({ "2.5.4.3": "encryption" }),
+            &json!(["keyEncipherment"]),
+        );
+        // RSA-2048 encrypts 190 bytes: the secret alone can be too long, or together
+        // with the caller's value.
+        // RSA-2048 encrypts 190 bytes, so 200 is too long alone, and 180 with the
+        // caller's 13-digit value.
+        for secret in [vec![b'a'; 200], vec![b'a'; 180]] {
+            let error = head_with(&inject, &secret, &caller_body(&issued.cert_pem)).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::BadRequest);
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_not_an_rsa_key_is_refused() {
+        let ca = TestPki::new("encryption CA");
+        let issued = ca.certificate(
+            KeyKind::Ec,
+            pki::parameters(
+                &[(pki::DnType::CommonName, "encryption")],
+                &[KeyUsagePurpose::KeyEncipherment],
+                &[],
+            ),
+        );
+        let inject = encrypt_inject(
+            std::slice::from_ref(&ca.ca_pem),
+            &json!({ "2.5.4.3": "encryption" }),
+            &json!(["keyEncipherment"]),
+        );
+        assert_eq!(
+            head_with(&inject, b"the-secret", &caller_body(&issued.cert_pem))
+                .unwrap_err()
+                .code(),
+            ErrorCode::PolicyDenied
         );
     }
 }

@@ -42,6 +42,15 @@ impl<'a> Node<'a> {
             .map(Self::Raw)
     }
 
+    /// Whether this value is written as an array, without reading it.
+    pub(crate) fn is_array(&self) -> bool {
+        match self {
+            Self::Array(_) => true,
+            Self::Raw(raw) => raw.get().trim_start().starts_with('['),
+            Self::Object(_) | Self::Text(_) | Self::Json(_) => false,
+        }
+    }
+
     /// An empty object.
     pub(crate) fn empty_object() -> Self {
         Self::Object(BTreeMap::new())
@@ -144,6 +153,68 @@ impl<'a> Node<'a> {
             }
             _ => None,
         }
+    }
+
+    /// A scalar at an RFC 6901 pointer, as the caller wrote it: a string decoded to
+    /// its bytes, or a number as the token it was written as.
+    ///
+    /// `None` if there is nothing there, or what is there is an object, an array,
+    /// `true`, `false` or `null`.
+    ///
+    /// # Errors
+    ///
+    /// [`Unreadable`] if a level on the way cannot be read.
+    pub(crate) fn scalar_mut(
+        &mut self,
+        pointer: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, Unreadable> {
+        let Some(node) = self.pointer_mut(pointer)? else {
+            return Ok(None);
+        };
+        Ok(match node {
+            Self::Text(text) => Some(Zeroizing::new(text.as_bytes().to_vec())),
+            Self::Json(_) | Self::Object(_) | Self::Array(_) => None,
+            Self::Raw(raw) => {
+                let written = raw.get().trim();
+                let first = written.as_bytes().first().copied().unwrap_or(b'n');
+                match first {
+                    b'"' => serde_json::from_str::<String>(written)
+                        .ok()
+                        .map(|text| Zeroizing::new(text.into_bytes())),
+                    b'{' | b'[' | b't' | b'f' | b'n' => None,
+                    // Anything else a JSON value can start with is a number, and the
+                    // token is kept exactly as it was written.
+                    _ => Some(Zeroizing::new(written.as_bytes().to_vec())),
+                }
+            }
+        })
+    }
+
+    /// Removes the value at an RFC 6901 pointer, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// [`Unreadable`] if a level on the way cannot be read.
+    pub(crate) fn remove_at(&mut self, pointer: &str) -> Result<bool, Unreadable> {
+        let Some((parent, token)) = pointer.rsplit_once('/') else {
+            return Ok(false);
+        };
+        let token = token.replace("~1", "/").replace("~0", "~");
+        let Some(node) = self.pointer_mut(parent)? else {
+            return Ok(false);
+        };
+        node.open()?;
+        Ok(match node {
+            Self::Object(members) => members.remove(&token).is_some(),
+            Self::Array(items) => match array_index(&token) {
+                Some(index) if index < items.len() => {
+                    items.remove(index);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        })
     }
 
     /// Writes the document. A value kept as written is copied byte for byte.

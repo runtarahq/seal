@@ -5,6 +5,27 @@ All notable changes to seal are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Security fixes are also announced as
 GitHub Security Advisories.
 
+## [Unreleased]
+
+### Added
+
+- The `encrypt` injection: seal builds a plaintext from the secret and values the caller
+  sends (`{}` once for the secret, `{body:<pointer>}` for a scalar from the request's JSON
+  body), encrypts it with RSAES-OAEP (SHA-256, MGF1-SHA-256) to a key the policy vouches
+  for, and writes the base64 ciphertext, and optionally a key id, into the body. The
+  recipient is either a `certificate` the caller sends, which must chain to one of the
+  policy's anchors and carry the subject attributes and key usage it names, or a `pinned`
+  key whose DER `SubjectPublicKeyInfo` hashes to one of its pins. The certificate is
+  verified before the secret is opened, the caller never chooses the key, and the
+  plaintext is bounded so its length is not told. Audit records gain `encrypt_scheme` and
+  `key_id`. See [`docs/policy.md`](docs/policy.md#encrypt). The sealed-value format is
+  unchanged (`"v": 2`). One consequence: an older seal refuses a value sealed under an
+  `encrypt` policy when it opens it, not when it seals it, so rolling back after sealing
+  such values makes them unusable until they are resealed.
+- The builders `encrypt_certificate` and `encrypt_pinned`, and `seal-testkit`'s
+  `KeyKind` (`Rsa`), `TestPki::intermediate`, `TestPki::certificate` and `pki::parameters`,
+  so a test can make the chained, RSA, key-usage-bearing certificates an encryption needs.
+
 ## [0.5.0]
 
 ### Added

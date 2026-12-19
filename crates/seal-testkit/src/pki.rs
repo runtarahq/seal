@@ -1,11 +1,8 @@
 //! A throwaway certificate authority for tests.
 
-pub use rcgen::DnType;
+pub use rcgen::{DnType, ExtendedKeyUsagePurpose, KeyUsagePurpose, date_time_ymd};
 
-use rcgen::{
-    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PublicKeyData,
-};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PublicKeyData};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 /// A certificate and its key.
@@ -19,10 +16,60 @@ pub struct Issued {
     pub cert_der: CertificateDer<'static>,
     /// Its public key, as a DER `SubjectPublicKeyInfo`: what a pin hashes.
     pub spki_der: Vec<u8>,
+    /// The certificates above this one, in PEM, nearest first: what a caller sends as
+    /// intermediates.
+    pub chain_pem: Vec<String>,
     key_der: Vec<u8>,
 }
 
+/// How a certificate's key is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    /// ECDSA P-256, which is what a certificate gets by default.
+    Ec,
+    /// RSA, which is what a key a plaintext is encrypted to must be.
+    Rsa,
+}
+
+impl KeyKind {
+    fn generate(self) -> KeyPair {
+        match self {
+            Self::Ec => KeyPair::generate(),
+            Self::Rsa => KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256),
+        }
+        .unwrap_or_else(|_| unreachable!("key generation"))
+    }
+}
+
+/// Parameters for a certificate a test then changes: its subject, key usage and
+/// extended key usage, as the `keyUsage` and `extKeyUsage` extensions.
+///
+/// # Panics
+///
+/// Panics if the parameters cannot be made, which only a broken build causes.
+#[must_use]
+pub fn parameters(
+    subject: &[(DnType, &str)],
+    key_usages: &[KeyUsagePurpose],
+    extended_key_usages: &[ExtendedKeyUsagePurpose],
+) -> CertificateParams {
+    let mut params =
+        CertificateParams::new(Vec::<String>::new()).unwrap_or_else(|_| unreachable!("parameters"));
+    for (kind, value) in subject {
+        params.distinguished_name.push(kind.clone(), *value);
+    }
+    params.key_usages = key_usages.to_vec();
+    params.extended_key_usages = extended_key_usages.to_vec();
+    params
+}
+
 impl Issued {
+    /// The private key, as PKCS#8 DER.
+    #[must_use]
+    pub fn key_pkcs8(&self) -> &[u8] {
+        &self.key_der
+    }
+
     /// The private key, for rustls.
     ///
     /// # Panics
@@ -95,7 +142,35 @@ impl TestPki {
             key_pem: key.serialize_pem(),
             cert_der: cert.der().clone(),
             spki_der: key.subject_public_key_info(),
+            chain_pem: Vec::new(),
             key_der: key.serialize_der(),
+        }
+    }
+
+    /// A certificate for `params`, signed by this CA, with a key of `kind`.
+    #[must_use]
+    pub fn certificate(&self, kind: KeyKind, params: CertificateParams) -> Issued {
+        self.issue_for(params, &kind.generate())
+    }
+
+    /// A CA under this one, which issues end-entity certificates and whose own
+    /// certificate a caller sends as an intermediate.
+    #[must_use]
+    pub fn intermediate(&self, name: &str) -> Intermediate {
+        let key = KeyKind::Ec.generate();
+        let mut params = CertificateParams::new(Vec::<String>::new())
+            .unwrap_or_else(|_| unreachable!("parameters"));
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        params.distinguished_name.push(DnType::CommonName, name);
+        let issuer = Issuer::from_params(&self.ca_params, &self.ca_key);
+        let cert = params
+            .signed_by(&key, &issuer)
+            .unwrap_or_else(|_| unreachable!("signing"));
+        Intermediate {
+            ca_pem: cert.pem(),
+            params,
+            key,
         }
     }
 
@@ -114,6 +189,7 @@ impl TestPki {
             key_pem: key.serialize_pem(),
             cert_der: cert.der().clone(),
             spki_der: key.subject_public_key_info(),
+            chain_pem: Vec::new(),
             key_der: key.serialize_der(),
         }
     }
@@ -186,5 +262,33 @@ impl TestPki {
         let mut issued = self.issue_for(Self::client_params(common_name), &key);
         issued.key_pem = pkcs8_pem.to_owned();
         Some(issued)
+    }
+}
+
+/// A CA under a [`TestPki`]: a chain of more than one certificate.
+pub struct Intermediate {
+    params: CertificateParams,
+    key: KeyPair,
+    /// This CA's certificate, in PEM.
+    pub ca_pem: String,
+}
+
+impl Intermediate {
+    /// A certificate for `params`, signed by this CA.
+    #[must_use]
+    pub fn certificate(&self, kind: KeyKind, params: CertificateParams) -> Issued {
+        let key = kind.generate();
+        let issuer = Issuer::from_params(&self.params, &self.key);
+        let cert = params
+            .signed_by(&key, &issuer)
+            .unwrap_or_else(|_| unreachable!("signing"));
+        Issued {
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+            cert_der: cert.der().clone(),
+            spki_der: key.subject_public_key_info(),
+            chain_pem: vec![self.ca_pem.clone()],
+            key_der: key.serialize_der(),
+        }
     }
 }

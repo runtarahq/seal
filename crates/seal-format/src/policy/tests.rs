@@ -2001,3 +2001,252 @@ fn an_ftps_session_limit_tightens_and_is_never_zero() {
     );
     ftps(|r| r["limits"] = json!({ "ftps_max_session_s": 0 })).unwrap_err();
 }
+
+// Encrypting a plaintext to a key the policy vouches for.
+
+fn encrypt(change: impl FnOnce(&mut Value)) -> Result<Policy, FormatError> {
+    let mut inject = json!({
+        "plaintext": "{}|{body:/timestampMs}",
+        "scheme": "rsa_oaep_sha256",
+        "recipient": { "certificate": {
+            "from": { "json_field": "/recipient" },
+            "anchors": ["-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"],
+            "subject": { "2.5.4.97": "VATXX-0000000000" },
+            "key_usage": ["keyEncipherment"],
+        } },
+        "into": { "json_field": "/encrypted" },
+    });
+    change(&mut inject);
+    with_rule(|rule| {
+        rule["destination"] = json!({
+            "scheme": "https", "host": "api.example.com", "path": "/v2/auth/token"
+        });
+        rule["inject"] = json!({ "encrypt": inject });
+    })
+}
+
+#[test]
+fn accepts_an_encryption_to_a_certificate_the_caller_sends() {
+    let policy = encrypt(|_| ()).unwrap();
+    let Inject::Encrypt {
+        plaintext,
+        scheme,
+        recipient,
+        into,
+        key_id_into,
+    } = &policy.rules[0].inject
+    else {
+        panic!("not an encryption")
+    };
+    assert_eq!(plaintext, "{}|{body:/timestampMs}");
+    assert_eq!(*scheme, EncryptScheme::RsaOaepSha256);
+    assert_eq!(*into, EncryptTarget::JsonField("/encrypted".to_owned()));
+    assert!(key_id_into.is_none());
+    let EncryptRecipient::Certificate {
+        anchors,
+        subject,
+        key_usage,
+        eku,
+        ..
+    } = recipient
+    else {
+        panic!("not a certificate")
+    };
+    assert_eq!(anchors.len(), 1);
+    assert_eq!(subject["2.5.4.97"], "VATXX-0000000000");
+    assert_eq!(key_usage, &[KeyUsageBit::KeyEncipherment]);
+    assert!(eku.is_empty());
+}
+
+#[test]
+fn accepts_an_encryption_to_a_pinned_key_and_a_key_id() {
+    let policy = encrypt(|inject| {
+        inject["recipient"] = json!({ "pinned": {
+            "spki_sha256": ["sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="],
+            "from": { "json_field": "/publicKey" },
+        } });
+        inject["into"] = json!({ "json_field": "/encrypted" });
+        inject["key_id_into"] = json!({
+            "target": { "json_field": "/publicKeyId" },
+            "encoding": "cert_sha256_base64",
+        });
+    })
+    .unwrap();
+    let Inject::Encrypt { key_id_into, .. } = &policy.rules[0].inject else {
+        panic!("not an encryption")
+    };
+    let key_id = key_id_into.as_ref().unwrap();
+    assert_eq!(key_id.encoding, KeyIdEncoding::CertSha256Base64);
+    assert_eq!(
+        key_id.target,
+        EncryptTarget::JsonField("/publicKeyId".to_owned())
+    );
+}
+
+#[test]
+fn refuses_a_plaintext_template_that_cannot_be_read() {
+    for plaintext in [
+        json!("no secret"),
+        json!("{} and {}"),
+        json!("{} {literal}"),
+        json!("{} }"),
+        json!("{header:x} {}"),
+        json!("{}|{body:timestampMs}"),
+    ] {
+        encrypt(|inject| inject["plaintext"] = plaintext.clone()).unwrap_err();
+    }
+    let too_many = "{body:/a}{body:/b}{body:/c}{body:/d}{body:/e} {}";
+    encrypt(|inject| inject["plaintext"] = json!(too_many)).unwrap_err();
+    let long = format!("{}{{}}", "a".repeat(256));
+    encrypt(|inject| inject["plaintext"] = json!(long)).unwrap_err();
+}
+
+#[test]
+fn refuses_a_template_that_reads_what_the_injection_writes_or_reads() {
+    for pointer in ["/encrypted", "/encrypted/values", "/recipient"] {
+        let plaintext = format!("{{}}|{{body:{pointer}}}");
+        encrypt(|inject| inject["plaintext"] = json!(plaintext.clone())).unwrap_err();
+    }
+    // Under the pointer the caller's certificate is read from, which is refused too.
+    encrypt(|inject| {
+        inject["plaintext"] = json!("{}|{body:/recipient/der}");
+    })
+    .unwrap_err();
+    // A sibling that shares a prefix but no segment is fine, as is a pointer that
+    // merely starts with what the certificate is read from.
+    encrypt(|inject| {
+        inject["plaintext"] = json!("{}|{body:/recipientValue}");
+    })
+    .unwrap();
+}
+
+#[test]
+fn refuses_certificate_terms_a_chain_could_not_be_held_to() {
+    encrypt(|inject| inject["recipient"]["certificate"]["anchors"] = json!([])).unwrap_err();
+    encrypt(|inject| inject["recipient"]["certificate"]["anchors"] = json!(["not pem"]))
+        .unwrap_err();
+    encrypt(|inject| inject["recipient"]["certificate"]["subject"] = json!({})).unwrap_err();
+    encrypt(|inject| {
+        inject["recipient"]["certificate"]["subject"] = json!({ "organizationIdentifier": "x" });
+    })
+    .unwrap_err();
+    encrypt(|inject| {
+        inject["recipient"]["certificate"]["key_usage"] = json!([]);
+    })
+    .unwrap_err();
+    encrypt(|inject| {
+        inject["recipient"]["certificate"]["key_usage"] =
+            json!(["keyEncipherment", "keyEncipherment"]);
+    })
+    .unwrap_err();
+    encrypt(|inject| {
+        inject["recipient"]["certificate"]["eku"] = json!(["1.3.6.1.5.5.7.3.4", "nope"]);
+    })
+    .unwrap_err();
+    encrypt(|inject| {
+        inject["recipient"]["certificate"]["intermediates_from"] = json!({ "json_field": "wrong" });
+    })
+    .unwrap_err();
+}
+
+#[test]
+fn refuses_a_pinned_recipient_without_a_key_or_with_none() {
+    encrypt(|inject| {
+        inject["recipient"] = json!({ "pinned": { "spki_sha256": [], "from": "/k" } })
+    })
+    .unwrap_err();
+    encrypt(|inject| {
+        inject["recipient"] = json!({ "pinned": {
+            "spki_sha256": ["sha256//not-a-pin"],
+            "from": "/k",
+        } });
+    })
+    .unwrap_err();
+    encrypt(|inject| inject["recipient"] = json!({ "pinned": { "from": "/k" } })).unwrap_err();
+    encrypt(|inject| {
+        inject["recipient"] = json!({ "pinned": {
+            "spki_sha256": ["sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="],
+        } });
+    })
+    .unwrap_err();
+}
+
+#[test]
+fn encryption_needs_https_and_a_body_to_write_into() {
+    encrypt(|inject| inject["into"] = json!({ "json_field": "encrypted" })).unwrap_err();
+    encrypt(|inject| inject["into"] = json!({ "form_field": "encrypted" })).unwrap_err();
+    encrypt(|inject| inject["key_id_into"] = json!({ "target": { "json_field": "/k" } }))
+        .unwrap_err();
+    encrypt(|_| ())
+        .and_then(|mut rule| {
+            rule.rules[0].destination = Destination::Http {
+                scheme: Scheme::Http,
+                host: Host::new("api.example.com").unwrap(),
+                port: None,
+                path_prefix: None,
+                path: Some("/v2/auth/token".to_owned()),
+            };
+            rule.rules[0].allow_plain_http = true;
+            rule.validate()
+        })
+        .unwrap_err();
+}
+
+#[test]
+fn refuses_unknown_encryption_fields_and_schemes() {
+    encrypt(|inject| inject["unknown"] = json!(true)).unwrap_err();
+    encrypt(|inject| inject["scheme"] = json!("rsa_pkcs1v15")).unwrap_err();
+    encrypt(|inject| inject["recipient"]["certificate"]["unknown"] = json!(true)).unwrap_err();
+    encrypt(|inject| inject["into"] = json!({ "header": "x" })).unwrap_err();
+}
+
+#[test]
+fn the_builder_produces_an_encryption_rule() {
+    let terms = builder::CertificateTerms {
+        anchors: vec!["-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_owned()],
+        subject: vec![("2.5.4.97".to_owned(), "VATXX-0000000000".to_owned())],
+        key_usage: vec![KeyUsageBit::KeyEncipherment],
+        eku: Vec::new(),
+    };
+    let policy = builder::encrypt_certificate(
+        "https://api.example.com/v2/auth/token",
+        "{}|{body:/timestampMs}",
+        "/recipient",
+        "/encrypted",
+        &terms,
+        Some(("/publicKeyId", KeyIdEncoding::SpkiSha256Base64)),
+    )
+    .unwrap();
+    let Inject::Encrypt { key_id_into, .. } = &policy.rules[0].inject else {
+        panic!("not an encryption");
+    };
+    assert!(key_id_into.is_some());
+    builder::encrypt_certificate(
+        "http://api.example.com/v2/auth/token",
+        "{}",
+        "/recipient",
+        "/encrypted",
+        &terms,
+        None,
+    )
+    .unwrap_err();
+    builder::encrypt_certificate(
+        "https://api.example.com/v2/auth/token",
+        "no secret",
+        "/recipient",
+        "/encrypted",
+        &terms,
+        None,
+    )
+    .unwrap_err();
+    let pinned = builder::encrypt_pinned(
+        "https://api.example.com/v2/payments",
+        "{}",
+        "/publicKey",
+        "/encrypted",
+        &["sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="],
+        None,
+    )
+    .unwrap();
+    assert!(matches!(pinned.rules[0].inject, Inject::Encrypt { .. }));
+}

@@ -36,6 +36,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "encrypt_cert_fields"
+path = "fuzz_targets/encrypt_cert_fields.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encrypt_template"
+path = "fuzz_targets/encrypt_template.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "policy_parse"
 path = "fuzz_targets/policy_parse.rs"
 test = false

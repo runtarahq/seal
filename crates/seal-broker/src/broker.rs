@@ -416,6 +416,8 @@ impl Broker {
             exit_status: None,
             exit_signal: None,
             to: None,
+            encrypt_scheme: None,
+            key_id: None,
         };
         match self.prepare_session(request, &mut record).await {
             Ok(session) => Ok(session),
@@ -584,6 +586,8 @@ impl Broker {
             exit_status: None,
             exit_signal: None,
             to: None,
+            encrypt_scheme: None,
+            key_id: None,
         };
         match self.prepare_ssh_session(request, &mut record).await {
             Ok(session) => Ok(session),
@@ -1113,6 +1117,8 @@ impl Broker {
             exit_status: None,
             exit_signal: None,
             to: None,
+            encrypt_scheme: None,
+            key_id: None,
         }
     }
 
@@ -1162,6 +1168,38 @@ impl Broker {
         drop(policies);
 
         let limits = self.limits.tightened_by(&plan.limits);
+        // A plan that encrypts a plaintext needs the body before the head is built: the
+        // key it encrypts to is the caller's, and is checked before the secret is
+        // opened, and the plaintext is built inside that window.
+        let encrypts = crate::matcher::encrypts(&plan);
+        let mut stream = Some(body);
+        let mut permit = if encrypts {
+            Some(self.buffer_permit(limits.first_byte_timeout).await?)
+        } else {
+            None
+        };
+        // Holding a capped buffer has a total deadline, to protect a scarce slot. What
+        // streams afterwards is timed like any other stream.
+        let stream_deadline = limits
+            .max_stream_duration
+            .map(|limit| Instant::now() + limit);
+        let mut total_deadline = encrypts.then(|| Instant::now() + limits.buffered_total_timeout);
+        let mut prefetched = None;
+        if encrypts {
+            let Some(incoming) = stream.take() else {
+                return Err(BrokerError::new(
+                    ErrorCode::Internal,
+                    "the body was read twice",
+                ));
+            };
+            let read = read_capped(
+                incoming,
+                limits.buffer_cap,
+                BrokerError::new(ErrorCode::BodyTooLarge, "the body is over the cap"),
+                |error| error,
+            );
+            prefetched = Some(within(total_deadline, read).await?);
+        }
         let mut outgoing = build_head(
             &plan,
             &target,
@@ -1171,8 +1209,20 @@ impl Broker {
                 plain: &plain,
             },
             self.clock.now(),
+            prefetched.as_ref().map(|bytes| bytes.as_slice()),
         )?;
         drop(secrets);
+        if let Some(crate::inject::BodyInjection::Encrypt(parts)) = &outgoing.body {
+            let key_id = parts
+                .first()
+                .and_then(|part| part.key_id.as_ref())
+                .map(|key_id| key_id.to_string());
+            let scheme = parts.first().map(|part| part.scheme);
+            audit.update(|record| {
+                record.encrypt_scheme = scheme;
+                record.key_id = key_id;
+            });
+        }
 
         let mut signing = outgoing.signing;
         let mut outgoing_headers = outgoing.headers;
@@ -1180,7 +1230,10 @@ impl Broker {
         // signing, not added by the HTTP layer afterwards.
         if signing.is_some()
             && !outgoing_headers.contains_key(header::CONTENT_LENGTH)
-            && let Some(length) = http_body::Body::size_hint(&body).exact().filter(|n| *n > 0)
+            && let Some(incoming) = stream.as_ref()
+            && let Some(length) = http_body::Body::size_hint(incoming)
+                .exact()
+                .filter(|n| *n > 0)
         {
             outgoing_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
         }
@@ -1204,21 +1257,16 @@ impl Broker {
         );
         let reading = outgoing.body.is_some() || !plan.form_requirements.is_empty() || hashing;
         let buffering = reading || plan.response.is_some();
-        let permit = if buffering {
-            Some(self.buffer_permit(limits.first_byte_timeout).await?)
-        } else {
-            None
-        };
-        // Holding a capped buffer has a total deadline, to protect a scarce slot. What
-        // streams afterwards is timed like any other stream.
-        let stream_deadline = limits
-            .max_stream_duration
-            .map(|limit| Instant::now() + limit);
-        let total_deadline = if buffering {
-            Some(Instant::now() + limits.buffered_total_timeout)
-        } else {
-            stream_deadline
-        };
+        if permit.is_none() && buffering {
+            permit = Some(self.buffer_permit(limits.first_byte_timeout).await?);
+        }
+        if total_deadline.is_none() {
+            total_deadline = if buffering {
+                Some(Instant::now() + limits.buffered_total_timeout)
+            } else {
+                stream_deadline
+            };
+        }
 
         let mut out_headers = outgoing_headers;
         let (path, query) = outgoing
@@ -1226,13 +1274,24 @@ impl Broker {
             .split_once('?')
             .unwrap_or((outgoing.path_and_query.as_str(), ""));
         let body = if reading {
-            let read = read_capped(
-                body,
-                limits.buffer_cap,
-                BrokerError::new(ErrorCode::BodyTooLarge, "the body is over the cap"),
-                |error| error,
-            );
-            let original = within(total_deadline, read).await?;
+            let original = match prefetched {
+                Some(bytes) => bytes,
+                None => {
+                    let Some(incoming) = stream.take() else {
+                        return Err(BrokerError::new(
+                            ErrorCode::Internal,
+                            "the body was read twice",
+                        ));
+                    };
+                    let read = read_capped(
+                        incoming,
+                        limits.buffer_cap,
+                        BrokerError::new(ErrorCode::BodyTooLarge, "the body is over the cap"),
+                        |error| error,
+                    );
+                    within(total_deadline, read).await?
+                }
+            };
             check_form_requirements(&plan.form_requirements, &out_headers, &original)?;
             let sent = match &outgoing.body {
                 Some(injection) => apply_to_body(injection, &out_headers, &original)?,
@@ -1244,24 +1303,30 @@ impl Broker {
             }
             wiped_body(sent)
         } else {
+            let Some(incoming) = stream.take() else {
+                return Err(BrokerError::new(
+                    ErrorCode::Internal,
+                    "the body was read twice",
+                ));
+            };
             match &signing {
                 Some(Signing::Aws { signer, .. }) => {
                     if let sigv4::Payload::Streaming { decoded_length } = signer.payload {
                         sigv4::prepare_streaming(&mut out_headers, decoded_length)?;
                         let seed =
                             signer.sign(method.as_str(), path, query, &mut out_headers, None)?;
-                        sigv4::ChunkedBody::new(body, signer.chunks(seed), decoded_length)
+                        sigv4::ChunkedBody::new(incoming, signer.chunks(seed), decoded_length)
                             .boxed_unsync()
                     } else {
                         signer.sign(method.as_str(), path, query, &mut out_headers, None)?;
-                        body
+                        incoming
                     }
                 }
                 Some(signing) => {
                     signing.sign(method.as_str(), path, query, &mut out_headers, None)?;
-                    body
+                    incoming
                 }
-                None => body,
+                None => incoming,
             }
         };
         drop(signing);

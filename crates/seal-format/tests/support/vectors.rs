@@ -8,7 +8,8 @@ use seal_format::id::KeyId;
 use seal_format::intake::{self, INTAKE_FIELD};
 use seal_format::policy::builder::{self, JwtOptions, OAuthClientAuth, OAuthConfig, PartSource};
 use seal_format::policy::{
-    AzureService, HmacHash, JwtAlg, JwtAudience, JwtClaims, JwtHeader, PayloadMode, ResponseFormat,
+    AzureService, HmacHash, JwtAlg, JwtAudience, JwtClaims, JwtHeader, KeyIdEncoding, KeyUsageBit,
+    PayloadMode, ResponseFormat,
 };
 use seal_format::seal::{EPHEMERAL_RANDOMNESS_BYTES, associated_data, seal_with_ephemeral_ikm};
 use seal_format::{Binding, FieldName, ItemId, KeysetId, Policy, PrivateKey};
@@ -77,6 +78,41 @@ fn jwt_policy(aud: JwtAudience) -> Policy {
     .client
 }
 
+/// A synthetic certificate, in PEM, for a vector only: a shape to accept, not a key
+/// anything trusts. It is fixed here rather than made per run, because the vectors must
+/// be deterministic, and its subject names no provider.
+const ANCHOR_PEM: &str = r"-----BEGIN CERTIFICATE-----
+MIIDNzCCAh+gAwIBAgIUYhFTvEufADJ7Nn5QrKemMBLTRw0wDQYJKoZIhvcNAQEL
+BQAwODEbMBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRY
+WC0wMDAwMDAwMDAwMB4XDTI2MTIxOTE3Mjg0MFoXDTM2MTIxNjE3Mjg0MFowODEb
+MBkGA1UEAwwSc2VhbCB2ZWN0b3IgYW5jaG9yMRkwFwYDVQRhDBBWQVRYWC0wMDAw
+MDAwMDAwMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAihUJp3yIivyQ
+5n2fGSy9RiLOwyT86ymPb5hi6rSAu9CDrUVRiJL2DVgGr67/6dFpEmCm7OoJinTG
+qS51Yg1PGQyggHVnRtpuUTMJOlKEpUI4y3XbcwB0DMvHhDLUE/SPXPw5hCd2cMFV
+/TWeZTteHbT6msAtZ2gGEhUwpK3P0Vk2Q0quA/KRtVY5UOsbt/krmfajAejVZrUV
+4u9gIy7BMDNel+eYluoW7rALagpyWviNnGTrnbjlPZ7PYAwKqbONmukNFNsElE2U
+9MGkLjChlm830thtU7NJu8VggD12Ye2tCAcvgeDDAv0mLG9tbfQVVz8gNB2tRqta
+NrnGfqd+LwIDAQABozkwNzAdBgNVHQ4EFgQU5fn1gstPravp0K0doBoPY1fP7RQw
+CwYDVR0PBAQDAgUgMAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggEBADUJd1O2
+RlkWD5VOd56Wh5mktoGcnmb8euUHuOPsm8bp3X1wP2pKe1/GtYkIRei3b2R22Dwi
+SUJGxf7ITkR3WNDJULr+bTiD06azNOHG3wJQ5pOIS0yu55tyjjzXaNAHIo+MqLEF
+0rFwlfIPhR90Hz26o8ZKtcs1cEzSWp7EQshbZeYfk2YMaQnomN04pii0RBZigoQK
+YK++Jwa6I6VL31W412fuFvZwWk7kGs+U/uqDS0N5Zr1w0650gQdvf30F3n742bkn
+no4BjOWTLaB/S3WeW0VFDVcDl1zHLG0oosIImf/61kRfdzBPwcZbHoYrgamov3qg
+Pm7Yr1ynw6ZH9nM=
+-----END CERTIFICATE-----
+";
+
+/// A certificate recipient, and what the policy holds it to.
+fn certificate_terms() -> builder::CertificateTerms {
+    builder::CertificateTerms {
+        anchors: vec![ANCHOR_PEM.to_owned()],
+        subject: vec![("2.5.4.97".to_owned(), "VATXX-0000000000".to_owned())],
+        key_usage: vec![KeyUsageBit::KeyEncipherment],
+        eku: Vec::new(),
+    }
+}
+
 /// Policies that exercise each part of the schema, by name.
 fn valid_policies() -> Vec<(&'static str, Policy)> {
     let field = |name: &str| FieldName::new(name).unwrap();
@@ -119,6 +155,54 @@ fn valid_policies() -> Vec<(&'static str, Policy)> {
             )
             .unwrap()
             .secret,
+        ),
+        (
+            "encrypted to a certificate the caller sends",
+            builder::encrypt_certificate(
+                "https://api.example.com/v2/auth/token",
+                "{}|{body:/timestampMs}",
+                "/recipient",
+                "/encrypted",
+                &certificate_terms(),
+                Some(("/publicKeyId", KeyIdEncoding::SpkiSha256Base64)),
+            )
+            .unwrap(),
+        ),
+        (
+            "an encrypted plaintext with text around the secret",
+            builder::encrypt_certificate(
+                "https://api.example.com/v2/auth/token",
+                "token={} (v1)",
+                "/recipient",
+                "/encrypted",
+                &certificate_terms(),
+                None,
+            )
+            .unwrap(),
+        ),
+        (
+            "an encrypted plaintext reading the most caller values",
+            builder::encrypt_certificate(
+                "https://api.example.com/v2/auth/token",
+                "{}|{body:/a}|{body:/b}|{body:/c}|{body:/d}",
+                "/recipient",
+                "/encrypted",
+                &certificate_terms(),
+                None,
+            )
+            .unwrap(),
+        ),
+        (
+            "encrypted to a pinned key",
+            builder::encrypt_pinned(
+                "https://api.example.com/v2/payments",
+                "{}",
+                "/publicKey",
+                "/encrypted",
+                &["sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="],
+                None,
+            )
+            .unwrap(),
         ),
         (
             "Azure Table",
@@ -253,6 +337,22 @@ fn invalid_policies() -> Vec<(&'static str, Value)> {
             "scheme": "ssh", "host": "sftp.example.com", "port": 22,
             "user": { "literal": "u" }, "host_keys": [host_key]
         })
+    };
+    let encrypt_rule = |plaintext: &str| {
+        json!({ "rules": [{
+            "destination": { "scheme": "https", "host": "api.example.com", "path": "/v2/token" },
+            "inject": { "encrypt": {
+                "plaintext": plaintext,
+                "scheme": "rsa_oaep_sha256",
+                "recipient": { "certificate": {
+                    "from": { "json_field": "/recipient" },
+                    "anchors": [ANCHOR_PEM],
+                    "subject": { "2.5.4.97": "VATXX-0000000000" },
+                    "key_usage": ["keyEncipherment"]
+                } },
+                "into": { "json_field": "/encrypted" }
+            } }
+        }] })
     };
     let jwt = |aud: Value| {
         json!({ "jwt_assertion": {
@@ -411,6 +511,86 @@ fn invalid_policies() -> Vec<(&'static str, Value)> {
         (
             "FTP password at an HTTP destination",
             rule(https.clone(), json!({ "ftp_password": {} })),
+        ),
+        (
+            "a plaintext template that would read its own ciphertext",
+            json!({ "rules": [{
+                "destination": { "scheme": "https", "host": "api.example.com", "path": "/v2/token" },
+                "inject": { "encrypt": {
+                    "plaintext": "{}|{body:/encrypted}",
+                    "scheme": "rsa_oaep_sha256",
+                    "recipient": { "certificate": {
+                        "from": { "json_field": "/recipient" },
+                        "anchors": [ANCHOR_PEM],
+                        "subject": { "2.5.4.97": "VATXX-0000000000" },
+                        "key_usage": ["keyEncipherment"]
+                    } },
+                    "into": { "json_field": "/encrypted" }
+                } }
+            }] }),
+        ),
+        (
+            "an encryption over plain http",
+            json!({ "rules": [{
+                "destination": { "scheme": "http", "host": "api.example.com" },
+                "allow_plain_http": true,
+                "inject": { "encrypt": {
+                    "plaintext": "{}",
+                    "scheme": "rsa_oaep_sha256",
+                    "recipient": { "certificate": {
+                        "from": { "json_field": "/recipient" },
+                        "anchors": [ANCHOR_PEM],
+                        "subject": { "2.5.4.97": "VATXX-0000000000" },
+                        "key_usage": ["keyEncipherment"]
+                    } },
+                    "into": { "json_field": "/encrypted" }
+                } }
+            }] }),
+        ),
+        (
+            "a plaintext template with no secret",
+            encrypt_rule("plain text"),
+        ),
+        (
+            "a plaintext template with the secret twice",
+            encrypt_rule("{} and {}"),
+        ),
+        (
+            "a plaintext template with a caller value and no secret",
+            encrypt_rule("{body:/a}"),
+        ),
+        (
+            "a plaintext template with an unmatched {",
+            encrypt_rule("{} {"),
+        ),
+        (
+            "a plaintext template with an unmatched }",
+            encrypt_rule("{} }"),
+        ),
+        ("a plaintext template with {{}}", encrypt_rule("{} {{}}")),
+        (
+            "a plaintext template reading a header",
+            encrypt_rule("{} {header:x}"),
+        ),
+        (
+            "a plaintext template with a literal",
+            encrypt_rule("{} {literal}"),
+        ),
+        (
+            "a plaintext template with an empty pointer",
+            encrypt_rule("{body:} {}"),
+        ),
+        (
+            "a plaintext template with a relative pointer",
+            encrypt_rule("{body:a} {}"),
+        ),
+        (
+            "a plaintext template with a control character in a pointer",
+            encrypt_rule("{body:/\u{1}} {}"),
+        ),
+        (
+            "a plaintext template reading more caller values than allowed",
+            encrypt_rule("{body:/a}{body:/b}{body:/c}{body:/d}{body:/e} {}"),
         ),
         ("nested response policy", {
             let mut policy = rule(https, bearer);

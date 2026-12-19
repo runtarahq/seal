@@ -116,6 +116,31 @@ Known risks the design accepts. Each needs to stay true and documented as seal i
   who runs it unread lets a compromised application choose where secrets go.
 - **Library mode** gives a compromised application every credential. The application
   logs this at startup and reports the mode.
+- **An encryption key the caller chooses would read the secret.** An `encrypt` rule
+  builds a plaintext from the secret and values the caller sends, and encrypts it to a key
+  the policy names: a certificate that must chain to one of the policy's anchors and carry
+  the subject and key usage it names, or a public key that must hash to one of its pins.
+  A caller that sends a key the policy does not name is refused before the secret is
+  opened, so choosing the key reads nothing. What the caller can choose is what surrounds
+  the secret inside the plaintext, which it already knows.
+- **A caller value inside the plaintext is bounded.** Each is a scalar of at most 256
+  bytes, at most four of them, and the whole plaintext is at most 256 bytes: a key n bytes
+  long encrypts n − 2·32 − 2 of them. What the caller controls is refused before the secret
+  is opened, and one message is returned however the plaintext came to be too long. That
+  message still tells a caller *whether* the secret fits, so one that grows its own value
+  until the refusal appears can bound the secret's length by the difference. Padding the
+  plaintext to the key's size would close it, and would break every provider that reads an
+  exact plaintext, so it is accepted: the caller learns a length, never a byte.
+- **An intermediate's extended key usage is not checked.** The policy's `eku` list is held
+  to the provider's end-entity certificate. A certificate authority's own EKU constrains
+  what it may sign, and is not enforced here: the anchors are fixed in the policy, so the
+  chain is already bounded to certificates those anchors issued.
+- **A provider that echoes the ciphertext tells the caller nothing.** The ciphertext is
+  not the secret and is not searched for in responses; the secret itself is, as for every
+  injection, so an echo of the plaintext is still caught if the provider has it.
+- **The public key handle is not zeroised.** The plaintext and the ciphertext are held in
+  buffers that are wiped, but a caller's certificate or public key is public material, and
+  is kept as it was sent until the request is built.
 - **A provider that returns a credential in another form.** seal drops a response
   header that repeats a secret it put in the request, and fails a response whose body
   repeats one, passing on none of it. It looks for the secret as it was sealed and as
