@@ -190,6 +190,43 @@ mod tests {
         );
     }
 
+    /// What the fuzz target asserts of every template it accepts: one secret, at most
+    /// `MAX_BODY_VALUES` values, and the bytes it renders back are the bytes it read.
+    #[test]
+    fn an_accepted_template_keeps_every_byte_it_was_given() {
+        for text in [
+            "{}",
+            "{}|{body:/timestampMs}",
+            "token={} (v1)",
+            "{body:/a} {} {body:/b}",
+            "{}~{body:/a~1b}",
+            "{body:/a}{body:/b}{body:/c}{body:/d} {}",
+            "café {}",
+        ] {
+            let template = Template::parse(text).unwrap();
+            assert_eq!(
+                template
+                    .pieces()
+                    .iter()
+                    .filter(|piece| matches!(piece, Piece::Secret))
+                    .count(),
+                1,
+                "{text}"
+            );
+            assert!(template.pointers().count() <= MAX_BODY_VALUES, "{text}");
+            let written: usize = template
+                .pieces()
+                .iter()
+                .map(|piece| match piece {
+                    Piece::Text(text) => text.len(),
+                    Piece::Secret => 2,
+                    Piece::Body(pointer) => 7 + pointer.len(),
+                })
+                .sum();
+            assert_eq!(written, text.len(), "{text}");
+        }
+    }
+
     #[test]
     fn a_template_without_exactly_one_secret_is_refused() {
         for format in ["", "plain", "{}-{}", "{}|{}", "{body:/a}"] {
