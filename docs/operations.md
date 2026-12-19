@@ -571,7 +571,9 @@ is someone guessing. A `presign` record has `expires_s`, how long the URL lasts:
 done with a URL afterwards never reaches seal. An `admit` record has `policies`, each
 field with the digest of the policy it was to be sealed under, as `field=digest`: it
 says afterwards which policy a secret was given, and a refused one what was asked for.
-An SSH record has `method` `sftp` or `exec`, and for a command, `command` as the caller
+An `encrypt` record has `encrypt_scheme`, how the plaintext was encrypted, and `key_id`,
+the base64 fingerprint of the key it was encrypted to: a public value, never the plaintext
+or the ciphertext. An SSH record has `method` `sftp` or `exec`, and for a command, `command` as the caller
 sent it and how it ended, `exit_status` or `exit_signal`. A command is the one text a
 caller writes into a record: an application passes its own secrets to a command on its
 input, never in it. An FTPS record has `op` `ftp`, the operation as its `method`
