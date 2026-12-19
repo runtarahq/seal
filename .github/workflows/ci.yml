@@ -303,6 +303,8 @@ jobs:
           - jwt_claims
           - intake_object
           - cert_identities
+          - encrypt_template
+          - encrypt_cert_fields
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
