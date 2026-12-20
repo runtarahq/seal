@@ -5,7 +5,7 @@ All notable changes to seal are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Security fixes are also announced as
 GitHub Security Advisories.
 
-## [Unreleased]
+## [0.6.1]
 
 ### Added
 
@@ -318,6 +318,7 @@ The first release.
 - The [threat model](docs/threat-model.md) states what seal does and does not protect
   against.
 
+[0.6.1]: https://github.com/runtarahq/seal/releases/tag/v0.6.1
 [0.6.0]: https://github.com/runtarahq/seal/releases/tag/v0.6.0
 [0.4.0]: https://github.com/runtarahq/seal/releases/tag/v0.4.0
 [0.3.1]: https://github.com/runtarahq/seal/releases/tag/v0.3.1
