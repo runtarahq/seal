@@ -222,10 +222,10 @@ jobs:
           /usr/bin/seal version
           getent passwd seal
           getent group seal
-          test "$(stat -c '%a %U:%G' /etc/seal)" = "750 root:seal"
-          test "$(stat -c '%a %U:%G' /var/lib/seal)" = "700 seal:seal"
-          test "$(stat -c '%a %U:%G' /var/lib/seal/keys)" = "700 seal:seal"
-          test "$(stat -c '%a %U:%G' /var/log/seal)" = "700 seal:seal"
+          test "$(sudo stat -c '%a %U:%G' /etc/seal)" = "750 root:seal"
+          test "$(sudo stat -c '%a %U:%G' /var/lib/seal)" = "700 seal:seal"
+          test "$(sudo stat -c '%a %U:%G' /var/lib/seal/keys)" = "700 seal:seal"
+          test "$(sudo stat -c '%a %U:%G' /var/log/seal)" = "700 seal:seal"
           # Fresh install must not enable or start the service before configuration.
           ! systemctl is-active --quiet seal.service
           ! systemctl is-enabled --quiet seal.service
