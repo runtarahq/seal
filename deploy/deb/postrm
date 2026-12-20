@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+    remove|purge)
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+        fi
+        if [ "$1" = "purge" ]; then
+            # Never remove keys, configuration or audit logs: destroying the
+            # wrapped keys or wrapping key makes every sealed value unreadable.
+            # Remove only empty directories, and keep the system user.
+            for dir in /var/log/seal /var/lib/seal/keys /var/lib/seal /etc/seal; do
+                rmdir "$dir" 2>/dev/null || true
+            done
+        fi
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+    *)
+        echo "postrm called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

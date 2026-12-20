@@ -5,6 +5,21 @@ All notable changes to seal are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Security fixes are also announced as
 GitHub Security Advisories.
 
+## [Unreleased]
+
+### Added
+
+- Debian (`.deb`) packaging for Ubuntu 26.04 LTS (`amd64` and `arm64`), built by
+  `scripts/package-deb.sh` from `deploy/deb/` and `deploy/systemd/seal.service`,
+  verified under systemd and the service test suite in CI, and published with build
+  provenance attestations on tagged releases and the rolling `dev` pre-release.
+
+### Fixed
+
+- `deploy/systemd/seal.service` now allows `prlimit64` and `setrlimit` alongside
+  `mlock` and `mlockall` under `SystemCallFilter=~@privileged @resources`, so
+  `seal`'s startup `RLIMIT_CORE=0` hardening succeeds under systemd.
+
 ## [0.6.0]
 
 ### Added

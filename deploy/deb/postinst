@@ -1,0 +1,52 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+    configure)
+        if command -v systemd-sysusers >/dev/null 2>&1; then
+            systemd-sysusers seal.conf
+        else
+            if ! getent group seal >/dev/null 2>&1; then
+                groupadd --system seal
+            fi
+            if ! getent passwd seal >/dev/null 2>&1; then
+                useradd --system --gid seal --no-create-home \
+                    --home-dir /nonexistent --shell /usr/sbin/nologin \
+                    --comment "seal credential broker" seal
+            fi
+        fi
+
+        # Create directories only if absent, so upgrades preserve ownership
+        # and permissions already set by an operator.
+        if [ ! -d /etc/seal ]; then
+            install -d -o root -g seal -m 0750 /etc/seal
+        fi
+        if [ ! -d /var/lib/seal ]; then
+            install -d -o seal -g seal -m 0700 /var/lib/seal
+        fi
+        if [ ! -d /var/lib/seal/keys ]; then
+            install -d -o seal -g seal -m 0700 /var/lib/seal/keys
+        fi
+        if [ ! -d /var/log/seal ]; then
+            install -d -o seal -g seal -m 0700 /var/log/seal
+        fi
+
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+            # Do not enable or start on a fresh install: seal needs a
+            # configuration and a wrapping key or KMS before it can run.
+            # On upgrade, restart only if it was already running.
+            if [ -n "${2:-}" ]; then
+                systemctl try-restart seal.service || true
+            fi
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "postinst called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0
