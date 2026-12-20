@@ -388,6 +388,8 @@ fn only_the_files_that_were_checked_are_released() {
     for (artifact, output) in [
         ("sealer-amd64", "needs.sealer.outputs.amd64"),
         ("sealer-arm64", "needs.sealer.outputs.arm64"),
+        ("deb-amd64", "needs.deb.outputs.amd64"),
+        ("deb-arm64", "needs.deb.outputs.arm64"),
         ("wasm", "needs.wasm.outputs.archive"),
     ] {
         assert!(
@@ -402,6 +404,16 @@ fn only_the_files_that_were_checked_are_released() {
     let sealer = sealer.split("\n  image:\n").next().unwrap();
     assert!(sealer.contains("cargo build --release --locked --package seal-sealer --target"));
     assert!(sealer.contains("seal-format feature \"open\""));
+    // The Debian package is saved and its digest taken before it is installed and tested.
+    let deb = workflow.split("\n  deb:\n").nth(1).unwrap();
+    let deb = deb.split("\n  containers:\n").next().unwrap();
+    assert!(deb.contains("scripts/package-deb.sh \"seal-$ARCH.deb\""));
+    let deb_saved = deb.find("sha256sum \"seal-$ARCH.deb\"").unwrap();
+    let deb_installed = deb
+        .find("apt-get install --yes \"./seal-$ARCH.deb\"")
+        .unwrap();
+    let deb_tested = deb.find("cargo test").unwrap();
+    assert!(deb_saved < deb_installed && deb_installed < deb_tested);
     let wasm = workflow.split("\n  wasm:\n").nth(1).unwrap();
     assert!(wasm.contains("scripts/package-wasm.sh seal-wasm.tar.gz"));
     // The rolling dev pre-release takes the same files the same way: only from main,
@@ -411,6 +423,16 @@ fn only_the_files_that_were_checked_are_released() {
     assert!(dev.contains("if: github.event_name == 'push' && github.ref == 'refs/heads/main'"));
     assert!(dev.contains("      - publish\n"));
     assert!(!dev.contains("pattern:") && !dev.contains("merge-multiple"));
+    for (artifact, output) in [
+        ("sealer-amd64", "needs.sealer.outputs.amd64"),
+        ("sealer-arm64", "needs.sealer.outputs.arm64"),
+        ("deb-amd64", "needs.deb.outputs.amd64"),
+        ("deb-arm64", "needs.deb.outputs.arm64"),
+        ("wasm", "needs.wasm.outputs.archive"),
+    ] {
+        assert!(dev.contains(&format!("name: {artifact}\n")), "{artifact}");
+        assert!(dev.contains(output), "{output}");
+    }
     let check = dev.find("sha256sum --check --strict").unwrap();
     let attest = dev.find("uses: actions/attest-build-provenance@").unwrap();
     let create = dev.find("gh release create dev").unwrap();

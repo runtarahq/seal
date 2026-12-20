@@ -89,6 +89,9 @@ scripts/package-wasm.sh
 # The musl target and a musl C compiler (musl-tools): the released binary is static
 cargo test --workspace --locked --target x86_64-unknown-linux-musl
 
+# Ubuntu 26.04 LTS with musl-tools and dpkg-deb: the Debian package
+scripts/package-deb.sh
+
 # Docker: the container image, started by the service tests in place of their binary
 docker build -f deploy/container/Dockerfile -t seal .
 SEAL_TEST_BIN="$PWD/scripts/seal-in-container.sh" \

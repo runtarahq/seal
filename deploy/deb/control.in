@@ -1,0 +1,15 @@
+Package: seal
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Runtara <security@runtara.com>
+Section: net
+Priority: optional
+Homepage: https://github.com/runtarahq/seal
+Installed-Size: @INSTALLED_SIZE@
+Recommends: systemd
+Description: Credential broker service and CLI
+ seal is a credential broker: applications store credentials they can write
+ but not read. Each secret is sealed to a public key, and only seal holds
+ the private key. seal opens the value, checks the request against the policy
+ sealed inside it, attaches the credential, sends the request itself, and
+ streams the response back.

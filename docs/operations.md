@@ -17,8 +17,21 @@ the mode, so the application can show it.
 
 ### Same host
 
-Install the binary, the [systemd unit](../deploy/systemd/seal.service) and the
-[configuration](../deploy/config/same-host.toml):
+On Ubuntu 26.04 LTS (`amd64` or `arm64`), install the `.deb` package from a release
+(verify its provenance first with `gh attestation verify`), copy an example
+configuration, create a wrapping key or configure a KMS, and start the unit:
+
+```sh
+gh attestation verify seal_<version>_amd64.deb --repo runtarahq/seal
+sudo apt-get install ./seal_<version>_amd64.deb
+sudo install -o root -g seal -m 0640 /usr/share/seal/examples/same-host.toml /etc/seal/seal.toml
+sudo seal keygen --wrapping-key /etc/seal/kek && sudo chown seal:seal /etc/seal/kek
+sudo systemctl enable --now seal
+```
+
+On another distribution, install the binary, the
+[systemd unit](../deploy/systemd/seal.service) and the
+[configuration](../deploy/config/same-host.toml) by hand:
 
 ```sh
 useradd --system --no-create-home seal
@@ -35,8 +48,8 @@ socket is group-readable, so add the application's user to seal's group.
 Use the [container image](../deploy/container/Dockerfile) or the binary, with the
 [configuration](../deploy/config/separate-machine.toml). The image is published as
 `ghcr.io/runtarahq/seal` for amd64 and arm64: a release is tagged with its version, such
-as `0.1.0`, and `latest`; `main` and `dev` follow the main branch, whose files (the
-sealer and `seal-wasm.tar.gz`) the rolling `dev` pre-release holds. Those tags move. Every image
+as `0.1.0`, and `latest`; `main` and `dev` follow the main branch, whose files (the `.deb` packages, the sealer
+and `seal-wasm.tar.gz`) the rolling `dev` pre-release holds. Those tags move. Every image
 also has the tag `sha-<commit>`, which does not, and a signed statement that the CI
 workflow of this repository built it from that commit. Deploy an image by its digest, and
 check the statement first:
@@ -46,8 +59,9 @@ gh attestation verify oci://ghcr.io/runtarahq/seal:sha-<commit> --repo runtarahq
 docker pull ghcr.io/runtarahq/seal@sha256:<the digest it printed>
 ```
 
-A release also has, on its GitHub page, what an application needs besides the image,
-each with such a statement: `seal-wasm.tar.gz`, the
+A release also has, on its GitHub page, what an application or host needs besides the
+image, each with such a statement: the Ubuntu 26.04 LTS `.deb` packages for `amd64` and
+`arm64`, `seal-wasm.tar.gz`, the
 [WebAssembly sealer](integrating.md#taking-in-a-secret-without-holding-it) to serve, and
 [`seal-sealer`](#sealing-from-a-terminal) for Linux on amd64 and arm64.
 
@@ -327,7 +341,7 @@ seal sends the keyset and kid as the KMS's `context`, so a wrapped key copied to
 another keyset or kid does not unwrap.
 
 **AWS KMS.** Only in a seal built with the `aws-kms` feature, which links the AWS SDK.
-The published container image has it; a build of your own needs
+The published container image and `.deb` package have it; a build of your own needs
 `cargo build --features aws-kms`. A seal built without it refuses this configuration at
 start-up and in `check-config`.
 

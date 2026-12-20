@@ -173,6 +173,104 @@ jobs:
           SEAL_TEST_BIN="$PWD/scripts/seal-in-container.sh" \
             cargo test --package seal --features aws-kms --test modes --test oauth --test service --locked
 
+  # The Debian package for Ubuntu 26.04 LTS, for each architecture: built and saved before
+  # it is installed, checked under systemd on Ubuntu 26.04, and exercised by the same
+  # service tests as the container image.
+  deb:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+    # The SHA-256 of the package each architecture saved, which the release jobs hold
+    # what they download to.
+    outputs:
+      amd64: ${{ steps.save.outputs.amd64 }}
+      arm64: ${{ steps.save.outputs.arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools
+      - run: rustup toolchain install && rustup target add "$TARGET"
+      - name: Build and save the Debian package
+        id: save
+        run: |
+          scripts/package-deb.sh "seal-$ARCH.deb"
+          echo "$ARCH=$(sha256sum "seal-$ARCH.deb" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deb-${{ matrix.arch }}
+          path: seal-${{ matrix.arch }}.deb
+          retention-days: 1
+          if-no-files-found: error
+      - name: Install the package on Ubuntu 26.04 and verify systemd
+        run: |
+          sudo apt-get install --yes "./seal-$ARCH.deb"
+          test -z "$(dpkg --verify seal)"
+          test -x /usr/bin/seal
+          /usr/bin/seal version
+          getent passwd seal
+          getent group seal
+          test "$(stat -c '%a %U:%G' /etc/seal)" = "750 root:seal"
+          test "$(stat -c '%a %U:%G' /var/lib/seal)" = "700 seal:seal"
+          test "$(stat -c '%a %U:%G' /var/lib/seal/keys)" = "700 seal:seal"
+          test "$(stat -c '%a %U:%G' /var/log/seal)" = "700 seal:seal"
+          # Fresh install must not enable or start the service before configuration.
+          ! systemctl is-active --quiet seal.service
+          ! systemctl is-enabled --quiet seal.service
+          systemd-analyze verify /usr/lib/systemd/system/seal.service
+          # Start the hardened systemd unit with the packaged example config.
+          sudo /usr/bin/seal keygen --wrapping-key /etc/seal/kek
+          sudo chown seal:seal /etc/seal/kek
+          sudo chmod 0600 /etc/seal/kek
+          sudo cp /usr/share/seal/examples/same-host.toml /etc/seal/seal.toml
+          sudo chown root:seal /etc/seal/seal.toml
+          sudo chmod 0640 /etc/seal/seal.toml
+          sudo -u seal /usr/bin/seal check-config --config /etc/seal/seal.toml
+          sudo systemctl start seal.service || { sudo journalctl -u seal.service --no-pager; exit 1; }
+          for _ in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:9464/readyz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+          systemctl is-active --quiet seal.service || { sudo journalctl -u seal.service --no-pager; exit 1; }
+          curl --fail --silent http://127.0.0.1:9464/healthz
+          curl --fail --silent http://127.0.0.1:9464/readyz
+          sudo test -S /run/seal/seal.sock
+          # Reinstall (upgrade path) keeps the running service healthy.
+          sudo apt-get install --reinstall --yes "./seal-$ARCH.deb"
+          for _ in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:9464/readyz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+          systemctl is-active --quiet seal.service || { sudo journalctl -u seal.service --no-pager; exit 1; }
+          sudo systemctl stop seal.service
+      - name: The service tests pass against the installed binary
+        run: |
+          SEAL_TEST_BIN=/usr/bin/seal \
+            cargo test --package seal --features aws-kms --test modes --test oauth --test service --locked
+      - name: Purge removes package files without destroying keys or config
+        run: |
+          sudo apt-get purge --yes seal
+          test ! -e /usr/bin/seal
+          test ! -e /usr/lib/systemd/system/seal.service
+          sudo test -f /etc/seal/kek
+          sudo test -f /etc/seal/seal.toml
+
   # RustFS, Azurite, Postgres 14 to 18, OpenSSH, and vsftpd, ProFTPD and Pure-FTPd
   # built on an Alpine image, with images pinned by digest in seal-testkit.
   containers:
@@ -331,6 +429,7 @@ jobs:
       - test-musl
       - sealer
       - image
+      - deb
       - containers
       - test-macos
       - deny
@@ -412,15 +511,16 @@ jobs:
           push-to-registry: true
 
   # On a tag, a GitHub release with what an application needs besides the image: the
-  # WebAssembly sealer it serves, and `seal-sealer` for scripts. Only once the image of
-  # the same commit is published, only the files the jobs above saved and checked, and
-  # each with a signed statement of where it was built, which
-  # `gh attestation verify <file> --repo runtarahq/seal` checks.
+  # Debian packages for Ubuntu 26.04 LTS, the WebAssembly sealer it serves, and
+  # `seal-sealer` for scripts. Only once the image of the same commit is published, only
+  # the files the jobs above saved and checked, and each with a signed statement of where
+  # it was built, which `gh attestation verify <file> --repo runtarahq/seal` checks.
   release:
     if: github.ref_type == 'tag'
     needs:
       - publish
       - sealer
+      - deb
       - wasm
     runs-on: ubuntu-latest
     permissions:
@@ -444,18 +544,37 @@ jobs:
           name: sealer-arm64
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: deb-amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deb-arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: wasm
       - name: The files are the ones that were checked
+        id: files
         run: |
-          test -n "$AMD64" && test -n "$ARM64" && test -n "$WASM"
+          test -n "$AMD64" && test -n "$ARM64" && test -n "$DEB_AMD64" && test -n "$DEB_ARM64" && test -n "$WASM"
+          version="${GITHUB_REF_NAME#v}"
+          deb_version="${version/-/\~}"
+          deb_amd64="seal_${deb_version}_amd64.deb"
+          deb_arm64="seal_${deb_version}_arm64.deb"
+          mv seal-amd64.deb "$deb_amd64"
+          mv seal-arm64.deb "$deb_arm64"
           printf '%s  %s\n' \
             "$AMD64" seal-sealer-linux-amd64 \
             "$ARM64" seal-sealer-linux-arm64 \
+            "$DEB_AMD64" "$deb_amd64" \
+            "$DEB_ARM64" "$deb_arm64" \
             "$WASM" seal-wasm.tar.gz > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
+          echo "deb_amd64=$deb_amd64" >> "$GITHUB_OUTPUT"
+          echo "deb_arm64=$deb_arm64" >> "$GITHUB_OUTPUT"
         env:
           AMD64: ${{ needs.sealer.outputs.amd64 }}
           ARM64: ${{ needs.sealer.outputs.arm64 }}
+          DEB_AMD64: ${{ needs.deb.outputs.amd64 }}
+          DEB_ARM64: ${{ needs.deb.outputs.arm64 }}
           WASM: ${{ needs.wasm.outputs.archive }}
       - name: Take the release's notes from the changelog
         run: |
@@ -479,6 +598,8 @@ jobs:
           subject-path: |
             seal-sealer-linux-amd64
             seal-sealer-linux-arm64
+            ${{ steps.files.outputs.deb_amd64 }}
+            ${{ steps.files.outputs.deb_arm64 }}
             seal-wasm.tar.gz
       - name: Create the release
         run: |
@@ -487,10 +608,13 @@ jobs:
           case "$version" in *-*) set -- --prerelease ;; *) set -- ;; esac
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$version" \
             --notes-file notes.md "$@" \
-            seal-sealer-linux-amd64 seal-sealer-linux-arm64 seal-wasm.tar.gz SHA256SUMS
+            seal-sealer-linux-amd64 seal-sealer-linux-arm64 \
+            "$DEB_AMD64" "$DEB_ARM64" seal-wasm.tar.gz SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          DEB_AMD64: ${{ steps.files.outputs.deb_amd64 }}
+          DEB_ARM64: ${{ steps.files.outputs.deb_arm64 }}
 
   # On a push to main, the rolling `dev` pre-release: what a tag's release holds, of
   # this commit, replaced on every push, with the `dev` tag moved to it. Projects
@@ -501,6 +625,7 @@ jobs:
     needs:
       - publish
       - sealer
+      - deb
       - wasm
     runs-on: ubuntu-latest
     permissions:
@@ -518,24 +643,36 @@ jobs:
           name: sealer-arm64
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: deb-amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deb-arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: wasm
       - name: The files are the ones that were checked
         run: |
-          test -n "$AMD64" && test -n "$ARM64" && test -n "$WASM"
+          test -n "$AMD64" && test -n "$ARM64" && test -n "$DEB_AMD64" && test -n "$DEB_ARM64" && test -n "$WASM"
           printf '%s  %s\n' \
             "$AMD64" seal-sealer-linux-amd64 \
             "$ARM64" seal-sealer-linux-arm64 \
+            "$DEB_AMD64" seal-amd64.deb \
+            "$DEB_ARM64" seal-arm64.deb \
             "$WASM" seal-wasm.tar.gz > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
         env:
           AMD64: ${{ needs.sealer.outputs.amd64 }}
           ARM64: ${{ needs.sealer.outputs.arm64 }}
+          DEB_AMD64: ${{ needs.deb.outputs.amd64 }}
+          DEB_ARM64: ${{ needs.deb.outputs.arm64 }}
           WASM: ${{ needs.wasm.outputs.archive }}
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             seal-sealer-linux-amd64
             seal-sealer-linux-arm64
+            seal-amd64.deb
+            seal-arm64.deb
             seal-wasm.tar.gz
       - name: Replace the dev release
         run: |
@@ -543,7 +680,8 @@ jobs:
           gh release create dev --prerelease --latest=false --target "$GITHUB_SHA" \
             --title "Development snapshot (dev)" \
             --notes "Rolling development snapshot of main at $GITHUB_SHA, replaced on every push to main; the image is ghcr.io/$GITHUB_REPOSITORY:dev. Not for production." \
-            seal-sealer-linux-amd64 seal-sealer-linux-arm64 seal-wasm.tar.gz SHA256SUMS
+            seal-sealer-linux-amd64 seal-sealer-linux-arm64 \
+            seal-amd64.deb seal-arm64.deb seal-wasm.tar.gz SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
