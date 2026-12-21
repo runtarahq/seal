@@ -347,3 +347,173 @@ pub fn serve_aws_instance_metadata(
         }),
     );
 }
+
+fn gcp_error(status: u16, status_name: &str) -> CannedResponse {
+    json_response(
+        status,
+        &json!({
+            "error": {
+                "code": status,
+                "message": "refused by the fake GCP KMS",
+                "status": status_name,
+            }
+        }),
+    )
+}
+
+fn gcp_encrypt(request: &Received, key_name: &str) -> Option<CannedResponse> {
+    let body: Value = serde_json::from_slice(&request.body).ok()?;
+    let plaintext = STANDARD.decode(body.get("plaintext")?.as_str()?).ok()?;
+    let aad = body
+        .get("additionalAuthenticatedData")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ciphertext = format!(
+        "fake.{}.{}",
+        URL_SAFE_NO_PAD.encode(aad),
+        URL_SAFE_NO_PAD.encode(masked(&plaintext)),
+    );
+    Some(json_response(
+        200,
+        &json!({
+            "name": format!("{key_name}/cryptoKeyVersions/1"),
+            "ciphertext": STANDARD.encode(ciphertext),
+        }),
+    ))
+}
+
+fn gcp_decrypt(request: &Received) -> Option<CannedResponse> {
+    let body: Value = serde_json::from_slice(&request.body).ok()?;
+    let aad = body
+        .get("additionalAuthenticatedData")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let raw = STANDARD.decode(body.get("ciphertext")?.as_str()?).ok()?;
+    let raw = String::from_utf8(raw).ok()?;
+    let mut parts = raw.split('.');
+    let (Some("fake"), Some(sealed_aad), Some(sealed), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if URL_SAFE_NO_PAD.decode(sealed_aad).ok()? != aad.as_bytes() {
+        return None;
+    }
+    let plaintext = masked(&URL_SAFE_NO_PAD.decode(sealed).ok()?);
+    Some(json_response(
+        200,
+        &json!({ "plaintext": STANDARD.encode(plaintext) }),
+    ))
+}
+
+/// The bearer token a stand-in GCP KMS expects at the moment.
+pub type GcpExpectedToken = Arc<Mutex<String>>;
+
+/// Makes `provider` answer as Google Cloud KMS does for one CryptoKey:
+/// `POST /v1/<key_name>:encrypt` and `POST /v1/<key_name>:decrypt`.
+/// Requests must carry `Authorization: Bearer <token>`. A ciphertext decrypts only with
+/// the `additionalAuthenticatedData` it was encrypted with.
+pub fn serve_gcp(provider: &MockProvider, key_name: &str, expected_token: &GcpExpectedToken) {
+    let encrypt_uri = format!("/v1/{key_name}:encrypt");
+    let decrypt_uri = format!("/v1/{key_name}:decrypt");
+    let key_name = key_name.to_owned();
+    let expected_token = Arc::clone(expected_token);
+    provider.handle(
+        "/v1/",
+        Arc::new(move |request: &Received| {
+            if request.method != "POST" {
+                return gcp_error(405, "METHOD_NOT_ALLOWED");
+            }
+            let expected = {
+                let guard = expected_token
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                format!("Bearer {guard}")
+            };
+            if request.header("authorization") != Some(expected.as_str()) {
+                return gcp_error(401, "UNAUTHENTICATED");
+            }
+            let path = request.uri.split('?').next().unwrap_or_default();
+            if path == encrypt_uri {
+                gcp_encrypt(request, &key_name)
+                    .unwrap_or_else(|| gcp_error(400, "INVALID_ARGUMENT"))
+            } else if path == decrypt_uri {
+                gcp_decrypt(request).unwrap_or_else(|| gcp_error(400, "INVALID_ARGUMENT"))
+            } else {
+                gcp_error(404, "NOT_FOUND")
+            }
+        }),
+    );
+}
+
+/// Makes `provider` answer as the GCE / GKE Workload Identity metadata server token
+/// endpoint: `GET /computeMetadata/v1/instance/service-accounts/<account>/token` with
+/// `Metadata-Flavor: Google`.
+pub fn serve_gcp_metadata(
+    provider: &MockProvider,
+    account: &str,
+    token: &GcpExpectedToken,
+    expires_in: u64,
+) {
+    let prefix = format!("/computeMetadata/v1/instance/service-accounts/{account}/token");
+    let token = Arc::clone(token);
+    provider.handle(
+        "/computeMetadata/",
+        Arc::new(move |request: &Received| {
+            let path = request.uri.split('?').next().unwrap_or_default();
+            if request.method != "GET" || path != prefix {
+                return plain_response(404, "not found");
+            }
+            if request.header("metadata-flavor") != Some("Google") {
+                return plain_response(403, "missing Metadata-Flavor header");
+            }
+            let current = token.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            json_response(
+                200,
+                &json!({
+                    "access_token": current,
+                    "expires_in": expires_in,
+                    "token_type": "Bearer",
+                }),
+            )
+        }),
+    );
+}
+
+/// Makes `provider` answer as Google's OAuth 2.0 JWT-bearer token endpoint (`POST /token`).
+/// Checks that `grant_type` is `urn:ietf:params:oauth:grant-type:jwt-bearer` and that an
+/// RS256 three-segment `assertion` was sent.
+pub fn serve_gcp_oauth_token(provider: &MockProvider, token: &GcpExpectedToken, expires_in: u64) {
+    let token = Arc::clone(token);
+    provider.handle(
+        "/token",
+        Arc::new(move |request: &Received| {
+            if request.method != "POST" {
+                return json_response(405, &json!({ "error": "method_not_allowed" }));
+            }
+            let body = std::str::from_utf8(&request.body).unwrap_or_default();
+            let mut grant_ok = false;
+            let mut assertion_ok = false;
+            for (k, v) in form_urlencoded::parse(body.as_bytes()) {
+                if k == "grant_type" && v == "urn:ietf:params:oauth:grant-type:jwt-bearer" {
+                    grant_ok = true;
+                }
+                if k == "assertion" && v.split('.').count() == 3 {
+                    assertion_ok = true;
+                }
+            }
+            if !grant_ok || !assertion_ok {
+                return json_response(400, &json!({ "error": "invalid_request" }));
+            }
+            let current = token.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            json_response(
+                200,
+                &json!({
+                    "access_token": current,
+                    "expires_in": expires_in,
+                    "token_type": "Bearer",
+                }),
+            )
+        }),
+    );
+}

@@ -17,6 +17,16 @@
 //!   owner can read. Or `SEAL_TEST_AWS_KMS_FOUND=1`, to use what the AWS SDK finds: the
 //!   environment, `~/.aws`, or the role of the instance, task or pod the test runs in.
 //! - Optionally `SEAL_TEST_AWS_KMS_PROFILE`.
+//!
+//! Google Cloud KMS:
+//!
+//! - `SEAL_TEST_GCP_KMS_KEY_NAME`: `projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`.
+//! - One of:
+//!   - `SEAL_TEST_GCP_KMS_TOKEN_FILE`: a private file holding an OAuth 2.0 access token
+//!     (for example from `gcloud auth print-access-token --impersonate-service-account=...`).
+//!   - `SEAL_TEST_GCP_KMS_CREDENTIALS_FILE`: a service account JSON key file readable only
+//!     by its owner.
+//!   - `SEAL_TEST_GCP_KMS_METADATA=1`, to use the GCE / GKE Workload Identity metadata server.
 
 #![allow(
     clippy::unwrap_used,
@@ -141,6 +151,42 @@ async fn aws_kms_wraps_and_unwraps_a_key() {
         key_arn,
         credentials,
         endpoint: None,
+        ca_pem: None,
+        timeout: Duration::from_secs(10),
+    })
+    .unwrap();
+    round_trip(&wrap, false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a key in Google Cloud KMS"]
+async fn gcp_kms_wraps_and_unwraps_a_key() {
+    use seal_keys::{GcpCredentials, GcpKmsConfig, GcpKmsWrap};
+
+    let credentials = match (
+        setting("SEAL_TEST_GCP_KMS_TOKEN_FILE"),
+        setting("SEAL_TEST_GCP_KMS_CREDENTIALS_FILE"),
+        setting("SEAL_TEST_GCP_KMS_METADATA"),
+    ) {
+        (Some(path), _, _) => Some(GcpCredentials::TokenFile(path.into())),
+        (None, Some(path), _) => Some(GcpCredentials::ServiceAccountFile(path.into())),
+        (None, None, Some(_)) => Some(GcpCredentials::Metadata {
+            endpoint: None,
+            service_account: setting("SEAL_TEST_GCP_KMS_SERVICE_ACCOUNT"),
+        }),
+        (None, None, None) => None,
+    };
+    let (Some(key_name), Some(credentials)) = (setting("SEAL_TEST_GCP_KMS_KEY_NAME"), credentials)
+    else {
+        println!("skipped: the SEAL_TEST_GCP_KMS_* settings are not all set");
+        return;
+    };
+    let _logs = Logs::print_at_the_end();
+    println!("credentials: {credentials:?}");
+    let wrap = GcpKmsWrap::new(&GcpKmsConfig {
+        key_name,
+        credentials,
+        endpoint: setting("SEAL_TEST_GCP_KMS_ENDPOINT"),
         ca_pem: None,
         timeout: Duration::from_secs(10),
     })

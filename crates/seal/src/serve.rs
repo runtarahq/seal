@@ -14,8 +14,8 @@ use seal_broker::{Broker, BrokerConfig, Environment, Limits};
 #[cfg(feature = "aws-kms")]
 use seal_keys::{AwsCredentials, AwsKmsConfig, AwsKmsWrap};
 use seal_keys::{
-    DirKeySource, FileKeyWrap, KeySource, KeyWrap, KeyWraps, Keyring, OvhKmsAuth, OvhKmsConfig,
-    OvhKmsWrap, S3KeySource, S3KeySourceConfig,
+    DirKeySource, FileKeyWrap, GcpCredentials, GcpKmsConfig, GcpKmsWrap, KeySource, KeyWrap,
+    KeyWraps, Keyring, OvhKmsAuth, OvhKmsConfig, OvhKmsWrap, S3KeySource, S3KeySourceConfig,
 };
 use seal_proto::MAX_BODY_CHUNK;
 use seal_proto::v1::seal_server::SealServer;
@@ -143,6 +143,29 @@ pub fn key_wrap(config: &WrapConfig) -> Result<Arc<dyn KeyWrap>, String> {
         WrapConfig::AwsKms(_) => {
             return Err("keys.wrap.aws_kms needs a seal built with the aws-kms feature".to_owned());
         }
+        WrapConfig::GcpKms(kms) => Arc::new(
+            GcpKmsWrap::new(&GcpKmsConfig {
+                key_name: kms.key_name.clone(),
+                credentials: match (&kms.credentials_file, &kms.token_file) {
+                    (Some(path), None) => GcpCredentials::ServiceAccountFile(path.clone()),
+                    (None, Some(path)) => GcpCredentials::TokenFile(path.clone()),
+                    (None, None) => GcpCredentials::Metadata {
+                        endpoint: None,
+                        service_account: kms.service_account.clone(),
+                    },
+                    (Some(_), Some(_)) => {
+                        return Err(
+                            "keys.wrap.gcp_kms accepts at most one of credentials_file or token_file"
+                                .to_owned(),
+                        );
+                    }
+                },
+                endpoint: kms.endpoint.clone(),
+                ca_pem: kms.ca.as_ref().map(read).transpose()?,
+                timeout: KMS_TIMEOUT,
+            })
+            .map_err(|error| error.to_string())?,
+        ),
         WrapConfig::OvhKms(kms) => {
             let auth = match (&kms.cert, &kms.key, &kms.token_file) {
                 (Some(cert), Some(key), None) => OvhKmsAuth::Certificate {

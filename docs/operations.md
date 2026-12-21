@@ -122,7 +122,7 @@ asked for. A certificate that matches two configured callers is refused.
 | Setting | Default | |
 |---|---|---|
 | `source` | | `{ dir = "…" }`: the directory that holds the wrapped keys, as `<dir>/<keyset>/<kid>.json`. Or `{ s3 = { … } }`, a bucket that several instances share: see [keys in a bucket](#keys-in-a-bucket) |
-| `wrap` | | The wrapping key that new keys are wrapped with. `{ file = "…" }`: 32 bytes readable only by seal's user. Or `{ ovh_kms = { … } }` or `{ aws_kms = { … } }`, a key that stays in a KMS: see [wrapping with a KMS](#wrapping-with-a-kms) |
+| `wrap` | | The wrapping key that new keys are wrapped with. `{ file = "…" }`: 32 bytes readable only by seal's user. Or `{ ovh_kms = { … } }`, `{ aws_kms = { … } }` or `{ gcp_kms = { … } }`, a key that stays in a KMS: see [wrapping with a KMS](#wrapping-with-a-kms) |
 | `unwrap_also` | `[]` | Older wrapping keys, each written as `wrap` is. They wrap nothing new, and unwrap any stored key that names them, while the wrapping key is replaced. Take one out as soon as `seal rewrap` is done, and at once if it may have leaked: while it is listed, whoever has it and can write to the key source can add a key of their own: see [rotating the wrapping key](#rotating-the-wrapping-key) |
 | `idle_evict` | `15m` | A keyset unused this long is dropped from memory |
 | `refresh_interval` | `60s` | How often a loaded keyset is fetched again |
@@ -405,7 +405,34 @@ A wrapped key copied to another keyset or kid does not unwrap, CloudTrail shows 
 keyset each `Decrypt` was for, and a key policy can limit an identity to some keysets
 with a condition on `kms:EncryptionContext:seal:keyset`.
 
-**Either KMS.** A wrapped key records the KMS key that wrapped it, and seal refuses one
+**Google Cloud KMS.** Create a symmetric encryption/decryption key in Cloud KMS and grant
+seal's service account `roles/cloudkms.cryptoKeyEncrypterDecrypter` on that CryptoKey alone.
+
+```toml
+[keys]
+source = { dir = "/var/lib/seal/keys" }
+# On GKE with Workload Identity or on GCE (uses the metadata server):
+wrap = { gcp_kms = { key_name = "projects/my-project/locations/europe-west1/keyRings/seal/cryptoKeys/wrapping" } }
+# Anywhere else, with a service account JSON key file readable only by seal's user:
+wrap = { gcp_kms = { key_name = "projects/my-project/locations/europe-west1/keyRings/seal/cryptoKeys/wrapping", credentials_file = "/etc/seal/gcp-sa.json" } }
+```
+
+| Setting | |
+|---|---|
+| `key_name` | The full CryptoKey resource name: `projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>`. Must not name a specific `cryptoKeyVersions/<version>` so Cloud KMS automatic rotation keeps working |
+| `credentials_file` | A Google Cloud service account JSON key file, readable only by seal's user. Read whenever a token is refreshed, so rotated keys need no restart. Without `credentials_file` or `token_file`, seal fetches short-lived tokens from the GCE / GKE Workload Identity metadata server |
+| `token_file` | A file holding a Google OAuth 2.0 access token, readable only by seal's user (for example minted via service account impersonation or an external token broker when static service account keys are disabled). Re-read on refresh or `401` |
+| `service_account` | The metadata server service account alias or email when neither `credentials_file` nor `token_file` is set. `default` if not given |
+| `endpoint` | The KMS API endpoint, if not `https://cloudkms.googleapis.com` (for example a Private Service Connect endpoint) |
+| `ca` | The CA of the endpoint's certificate, if it is not a public one |
+
+seal sends the keyset and kid as `additionalAuthenticatedData`, so a wrapped key copied
+to another keyset or kid does not unwrap. Access tokens are cached in memory and
+refreshed before expiry (and retried once on `401`). Cloud KMS automatic key rotation
+keeps `key_name` unchanged and needs nothing from seal; to re-wrap older keys under the
+new primary version, run `seal rewrap --include-current`.
+
+**Any KMS.** A wrapped key records the KMS key that wrapped it, and seal refuses one
 wrapped by any other.
 
 If the KMS cannot be reached or refuses, keys already unwrapped keep working until
@@ -413,7 +440,7 @@ If the KMS cannot be reached or refuses, keys already unwrapped keep working unt
 `/readyz` does not ask the KMS. Each refusal is logged with the HTTP status and the
 KMS's own name or code for the error, a failure to find AWS credentials is logged with
 what the SDK says of it, and each request is counted in `seal_kms_requests_total` by `kms`
-(`ovh` or `aws`), `operation` (`encrypt` or `decrypt`) and `outcome` (`ok`, `refused`, `unreachable` or
+(`ovh`, `aws` or `gcp`), `operation` (`encrypt` or `decrypt`) and `outcome` (`ok`, `refused`, `unreachable` or
 `timeout`). A request to the KMS may take ten seconds. The AWS SDK's own logging is off
 unless `RUST_LOG` turns it on: when a credential source fails, it logs the whole
 response, which may hold a token.
