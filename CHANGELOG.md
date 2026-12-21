@@ -5,6 +5,18 @@ All notable changes to seal are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Security fixes are also announced as
 GitHub Security Advisories.
 
+## [0.6.2]
+
+### Added
+
+- Google Cloud KMS key wrapping (`keys.wrap.gcp_kms`), calling Cloud KMS REST v1
+  `:encrypt` and `:decrypt` with no additional crate dependencies. Supports GCE / GKE
+  Workload Identity metadata server authentication by default, a private service
+  account JSON key file (`credentials_file`), or a private OAuth 2.0 access token file
+  (`token_file`, for impersonated tokens when static service account keys are disabled).
+  Binds wrapped keys to keyset and kid via `additionalAuthenticatedData` and records
+  KMS metrics under `kms="gcp"`. See [`docs/operations.md`](docs/operations.md#wrapping-with-a-kms).
+
 ## [0.6.1]
 
 ### Added
@@ -318,6 +330,7 @@ The first release.
 - The [threat model](docs/threat-model.md) states what seal does and does not protect
   against.
 
+[0.6.2]: https://github.com/runtarahq/seal/releases/tag/v0.6.2
 [0.6.1]: https://github.com/runtarahq/seal/releases/tag/v0.6.1
 [0.6.0]: https://github.com/runtarahq/seal/releases/tag/v0.6.0
 [0.4.0]: https://github.com/runtarahq/seal/releases/tag/v0.4.0
