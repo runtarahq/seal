@@ -342,6 +342,8 @@ pub enum WrapConfig {
     OvhKms(OvhKmsWrapConfig),
     /// A key in AWS KMS.
     AwsKms(AwsKmsWrapConfig),
+    /// A key in Google Cloud KMS.
+    GcpKms(GcpKmsWrapConfig),
 }
 
 impl WrapConfig {
@@ -370,6 +372,18 @@ impl WrapConfig {
                 "keys.wrap.aws_kms needs a seal built with the aws-kms feature",
             )),
             Self::AwsKms(_) => Ok(()),
+            Self::GcpKms(kms) => {
+                let auth_modes = usize::from(kms.credentials_file.is_some())
+                    + usize::from(kms.token_file.is_some())
+                    + usize::from(kms.service_account.is_some());
+                if auth_modes > 1 {
+                    Err(invalid(
+                        "keys.wrap.gcp_kms accepts at most one of credentials_file, token_file, or service_account",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
             Self::OvhKms(kms) => match (&kms.cert, &kms.key, &kms.token_file) {
                 (Some(_), Some(_), None) | (None, None, Some(_)) => Ok(()),
                 _ => Err(invalid(
@@ -395,6 +409,29 @@ pub struct AwsKmsWrapConfig {
     /// The endpoint, if it is not the region's public one.
     pub endpoint: Option<String>,
     /// The CA that issued the endpoint's certificate, if it is not a public one.
+    pub ca: Option<PathBuf>,
+}
+
+/// A key in Google Cloud KMS, and seal's credentials for it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GcpKmsWrapConfig {
+    /// The full resource name of the symmetric CryptoKey:
+    /// `projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>`.
+    pub key_name: String,
+    /// A Google Cloud service account JSON key file that only seal's user can read.
+    /// Without `credentials_file` or `token_file`, seal uses the GCE / GKE Workload
+    /// Identity metadata server.
+    pub credentials_file: Option<PathBuf>,
+    /// A file holding a Google OAuth 2.0 access token that only seal's user can read.
+    pub token_file: Option<PathBuf>,
+    /// The metadata server service account alias or email when neither
+    /// `credentials_file` nor `token_file` is set. `default` if not given.
+    pub service_account: Option<String>,
+    /// The endpoint, if it is not `https://cloudkms.googleapis.com` (for example a
+    /// Private Service Connect endpoint).
+    pub endpoint: Option<String>,
+    /// The CA that issued the endpoint's certificate, in PEM, if it is not a public one.
     pub ca: Option<PathBuf>,
 }
 
@@ -1014,6 +1051,53 @@ mod tests {
         assert!(WrapConfig::parse(&aws.replace("credentials_file", "credentials")).is_err());
         assert!(
             WrapConfig::parse("{ aws_kms = { credentials_file = \"/etc/seal/aws\" } }").is_err()
+        );
+
+        let gcp_meta = "{ gcp_kms = { key_name = \"projects/my-proj/locations/europe-west1/keyRings/seal/cryptoKeys/wrap\" } }";
+        let gcp_file = "{ gcp_kms = { key_name = \"projects/my-proj/locations/europe-west1/keyRings/seal/cryptoKeys/wrap\", \
+                        credentials_file = \"/etc/seal/gcp-sa.json\" } }";
+        assert!(matches!(
+            WrapConfig::parse(gcp_meta).unwrap(),
+            WrapConfig::GcpKms(GcpKmsWrapConfig {
+                credentials_file: None,
+                service_account: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            WrapConfig::parse(gcp_file).unwrap(),
+            WrapConfig::GcpKms(GcpKmsWrapConfig {
+                credentials_file: Some(_),
+                ..
+            })
+        ));
+        let gcp_token = "{ gcp_kms = { key_name = \"projects/my-proj/locations/europe-west1/keyRings/seal/cryptoKeys/wrap\", \
+                         token_file = \"/etc/seal/gcp-token\" } }";
+        assert!(matches!(
+            WrapConfig::parse(gcp_token).unwrap(),
+            WrapConfig::GcpKms(GcpKmsWrapConfig {
+                token_file: Some(_),
+                ..
+            })
+        ));
+        Config::parse(&MINIMAL.replace("{ file = \"/etc/seal/kek\" }", gcp_meta)).unwrap();
+        assert!(
+            WrapConfig::parse(
+                "{ gcp_kms = { key_name = \"projects/p/locations/l/keyRings/r/cryptoKeys/k\", \
+                 credentials_file = \"/etc/seal/sa.json\", token_file = \"/etc/seal/tok\" } }"
+            )
+            .is_err()
+        );
+        assert!(
+            WrapConfig::parse(
+                "{ gcp_kms = { key_name = \"projects/p/locations/l/keyRings/r/cryptoKeys/k\", \
+                 credentials_file = \"/etc/seal/sa.json\", service_account = \"default\" } }"
+            )
+            .is_err()
+        );
+        assert!(
+            WrapConfig::parse("{ gcp_kms = { credentials_file = \"/etc/seal/sa.json\" } }")
+                .is_err()
         );
     }
 
