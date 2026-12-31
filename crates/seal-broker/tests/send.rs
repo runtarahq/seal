@@ -125,6 +125,42 @@ async fn each_injection_kind_reaches_the_provider_as_the_rule_says() {
     assert_eq!(received, json!({ "a": 1, "auth": { "token": "s3cret" } }));
 }
 
+/// Multiple sealed query parameters with distinct names reach the provider alongside
+/// caller query parameters, with URL-reserved characters percent-encoded.
+#[tokio::test]
+async fn multiple_query_secrets_reach_the_provider_alongside_caller_parameters() {
+    let provider = MockProvider::plain().await;
+    let harness = Harness::new();
+    let key = harness.seal(
+        "key",
+        b"k+1&a=b/c",
+        &plain_policy(&provider, &json!({ "query": { "name": "key" } })),
+    );
+    let token = harness.seal(
+        "token",
+        b"tok en?x#y",
+        &plain_policy(&provider, &json!({ "query": { "name": "token" } })),
+    );
+
+    let response = harness
+        .get(
+            &url(&provider, "/quiet?limit=10"),
+            &[("key", &key), ("token", &token)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200);
+    read_body(response).await.unwrap();
+
+    let received = provider.received();
+    assert_eq!(received.len(), 1);
+    assert_eq!(
+        received[0].uri,
+        "/quiet?limit=10&key=k%2B1%26a%3Db%2Fc&token=tok%20en%3Fx%23y"
+    );
+    assert_eq!(harness.audit.last().path.as_deref(), Some("/quiet"));
+}
+
 /// A provider that repeats the credential in a response header does not hand it to
 /// the caller, wherever in the request head seal put it.
 #[tokio::test]
@@ -238,6 +274,65 @@ async fn a_secret_a_response_body_repeats_fails_the_response() {
     );
     let response = harness
         .get(&url(&provider, "/reflect"), &[("token", &token)])
+        .await
+        .unwrap();
+    assert_eq!(read_body(response).await.unwrap(), near.as_bytes());
+}
+
+/// A provider that echoes a query-injected secret in the response body—either in its raw
+/// form or as percent-encoded on the wire—fails the response with none of the secret
+/// passed on.
+#[tokio::test]
+async fn a_query_secret_reflected_in_a_response_body_fails_the_response() {
+    let provider = MockProvider::plain().await;
+    let harness = Harness::new();
+    let key = harness.seal(
+        "key",
+        b"QUERY+canary&v=1",
+        &plain_policy(&provider, &json!({ "query": { "name": "api_key" } })),
+    );
+    let large = "x".repeat(200_000);
+    for body in [
+        "{\"echo\":\"QUERY+canary&v=1\"}".to_owned(),
+        "{\"url\":\"/reflect?api_key=QUERY%2Bcanary%26v%3D1\"}".to_owned(),
+        format!("{large}QUERY+canary&v=1{large}"),
+        format!("{large}QUERY%2Bcanary%26v%3D1{large}"),
+    ] {
+        provider.respond(
+            "/reflect",
+            CannedResponse::ok("application/json", body.as_bytes()),
+        );
+        let response = harness
+            .get(&url(&provider, "/reflect"), &[("key", &key)])
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        let mut stream = response.body;
+        let error = loop {
+            match http_body_util::BodyExt::frame(&mut stream).await {
+                Some(Ok(frame)) => received.extend_from_slice(frame.data_ref().unwrap()),
+                Some(Err(error)) => break error,
+                None => panic!("the body came back whole"),
+            }
+        };
+        assert_eq!(error.code(), ErrorCode::ResponseUnparseable);
+        assert!(
+            !received.windows(5).any(|window| window == b"QUERY"),
+            "none of the credential was passed on"
+        );
+        let record = harness.audit.last();
+        assert_eq!(record.outcome, seal_broker::audit::Outcome::Failed);
+        assert_eq!(record.code, Some("RESPONSE_UNPARSEABLE"));
+    }
+
+    // A body that only resembles it comes back whole.
+    let near = format!("{large}QUERY+canary&v={large}");
+    provider.respond(
+        "/reflect",
+        CannedResponse::ok("application/json", near.as_bytes()),
+    );
+    let response = harness
+        .get(&url(&provider, "/reflect"), &[("key", &key)])
         .await
         .unwrap();
     assert_eq!(read_body(response).await.unwrap(), near.as_bytes());
